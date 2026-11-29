@@ -13,12 +13,15 @@ import subprocess
 import struct
 import tempfile
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 DESKTOP = Path(__file__).resolve().parent
 ROOT = DESKTOP.parent
 ANDROID = ROOT / "soundflow-android"
-VERSION = "1.2.2"
+VERSION = ET.parse(ANDROID / "AndroidManifest.xml").getroot().attrib[
+    "{http://schemas.android.com/apk/res/android}versionName"
+]
 
 
 def run(args, **options):

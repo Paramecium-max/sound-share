@@ -4,7 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/core"
 OUT="$CORE/build-soundflow-win"
-ZIG="${SOUNDFLOW_ZIG:-$HOME/.local/zig/zig}"
+TOOLS="${SOUNDFLOW_TOOLS_DIR:-$(dirname "$ROOT")/拆包内容/tools}"
+if [[ -n "${SOUNDFLOW_ZIG:-}" ]]; then
+  ZIG="$SOUNDFLOW_ZIG"
+elif [[ -x "$TOOLS/zig/zig" ]]; then
+  ZIG="$TOOLS/zig/zig"
+else
+  ZIG="$(command -v zig || printf '%s' "$HOME/.local/zig/zig")"
+fi
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "$TOOLS/rust/cargo/bin/cargo" ]]; then
+  export CARGO_HOME="${CARGO_HOME:-$TOOLS/rust/cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$TOOLS/rust/rustup}"
+  export PATH="$TOOLS/rust/cargo/bin:$PATH"
+fi
 TARGET=x86_64-pc-windows-gnu
 
 mkdir -p "$OUT"
@@ -25,5 +37,4 @@ export CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-$CARGO_TARGET_X86_6
 cargo build --locked --release --target "$TARGET" --target-dir "$OUT/rust" \
   --manifest-path "$ROOT/soundflow-android/Cargo.toml" --bin soundflow-core
 python3 "$ROOT/desktop/package_windows.py" \
-  --rust-core "$OUT/rust/$TARGET/release/soundflow-core.exe" --sender-dll "$OUT/soundflow_sender.dll" \
-  --output "$ROOT/desktop/release" "$@"
+  --rust-core "$OUT/rust/$TARGET/release/soundflow-core.exe" --sender-dll "$OUT/soundflow_sender.dll" "$@"

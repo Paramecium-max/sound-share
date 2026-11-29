@@ -1,10 +1,10 @@
-# 音流 · 全屋收发一体 v1.2.4
+# 音流 · 全屋收发一体 v1.2.5
 
-包名 `io.soundflow.receiver`，Android 10+，ARM64。集**独立双协议接收端**（Xiaomi MiPlay v3 + 通用 UPnP / DLNA MediaRenderer）与**全屋多设备同步发送端**（MiPlay WFD RTSP + MPEG-TS/RTP + UDP 微秒级时钟对齐引擎）于一体，不依赖小米私有互联服务。构建入口 `python3 build.py`，沿用本项目签名密钥；不要重新生成密钥。成品唯一存放在工作区 `输出内容/`，构建缓存按根目录 SOP 清理。
+包名为 `io.soundflow.receiver`。音流能接收小米妙播和 DLNA，也能把设备上的声音送到多台音箱。
+标准 APK 支持 Android 10 及以上，提供 ARM64、ARM32、x86 和 x86_64 四种包。
+旧款 x86 平板可选 Android 6 兼容包，按系统的 32 位或 64 位选包。
 
-- [v1.2.4 APK](../../输出内容/应用/音流全屋收发一体_v1.2.4.apk)
-- [v1.1.20 Magisk 固化包](../输出内容/刷机包/J716F_SoundFlow_独立音频接收器系统固化_v1.1.20.zip)
-- [v1.2.2 回退 APK](../../输出内容/旧包参考/音流/音流全屋收发一体_v1.2.2.apk)
+- [v1.2.5 安装包和更新说明](https://github.com/Paramecium-max/sound-share/releases/tag/v1.2.5)
 - [设计说明](DESIGN.md)
 - [开源组件与本地变更](UPSTREAM_CHANGES.md)
 

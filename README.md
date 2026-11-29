@@ -55,14 +55,23 @@ MiPlay、DLNA 接收和 C++ 发送引擎。桌面发送支持从 Windows 10 Buil
 
 ```bash
 npm ci --prefix soundflow-android/web
-python3 soundflow-android/build.py
+python3 build.py --dry-run
+python3 build.py
 cargo test --locked --manifest-path soundflow-android/Cargo.toml --workspace
 ```
 
+根目录构建脚本默认生成 Windows x64 便携 ZIP 和四个 Android APK（ARM64、ARM32、x86、x86_64）。
+Android 包位于 `release/android/`，Windows 包位于 `release/windows/`。两端构建清单记录文件和校验值。
+可用 `--target android-arm32`、`--target android-x86` 或 `--target android-x86_64` 单独构建对应的 APK。
+Windows 便携 ZIP 使用已有的 Authenticode 签名配置。本地仅需运行目录时可用 `--windows-format dir`。
+
 Android 编译需要 Android 35 平台、NDK、JDK 和 Rust 的
-`aarch64-linux-android` target。升级已有安装时，用
+`aarch64-linux-android`、`armv7-linux-androideabi`、`i686-linux-android` 和 `x86_64-linux-android` 目标。
+标准 APK 支持 Android 10 及以上。升级已有安装时，用
 `SOUNDFLOW_KS_FILE`、`SOUNDFLOW_KS_ALIAS`、`SOUNDFLOW_KS_PASS` 传入原签名。
-单应用采集仍受目标应用的 Android Playback Capture 策略约束。
+Android 6 兼容包使用 `soundflow-android/scripts/build_android6_x86.py` 构建，`--arch` 可选 `x86` 或 `x86_64`。
+应用内录按 UID 采集，受目标应用的 Android Playback Capture 策略约束，本机继续发声。
+ADB 免投屏可在具备音频路由权限的机型上仅将指定应用的声音送往音箱，停止发送时释放该路由。
 
 在 Windows 上安装 CMake、Visual Studio C++ 工具链、Windows SDK、NSIS 及 Rust
 的 `x86_64-pc-windows-msvc` target，执行 `python desktop/package_windows.py`。
@@ -70,3 +79,5 @@ Linux 交叉构建使用 `desktop/build_windows.sh`，需要 Zig、MinGW-w64、N
 和 Rust 的 `x86_64-pc-windows-gnu` target。也可用
 `package_windows.py --rust-core <exe> --sender-dll <dll>` 打包已经交叉编译的二进制。
 `--electron-dist` 可指定本地 Windows x64 Electron 目录或 ZIP。
+
+[各版本安装包](https://github.com/Paramecium-max/sound-share/releases) · [历史提交中文说明](docs/提交记录.md)
