@@ -579,6 +579,7 @@ public final class MainActivity extends Activity {
         rootHost = new FrameLayout(this);
         rootHost.setBackgroundColor(isSystemNight() ? Color.rgb(18, 18, 22) : Color.rgb(242, 242, 247));
         rootHost.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT < 30) return insets;
             Insets sb = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             float density = Math.max(1f, getResources().getDisplayMetrics().density);
             safeTopCss = Math.round(sb.top / density);
@@ -605,6 +606,7 @@ public final class MainActivity extends Activity {
 
     private void configureEdgeToEdgeWindow() {
         Window w = getWindow();
+        if (Build.VERSION.SDK_INT < 30) return;
         w.setDecorFitsSystemWindows(false);
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
@@ -878,6 +880,10 @@ public final class MainActivity extends Activity {
                 showJsToast("系统不支持内录服务");
                 return;
             }
+            if (Build.VERSION.SDK_INT < 29) {
+                showJsToast("系统播放捕获需要 Android 10；可使用本地 WAV 或校准音");
+                return;
+            }
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SENDER_PROJECTION);
         } catch (Throwable t) {
             MultiRoomManager.getInstance().onMediaProjectionDenied();
@@ -1101,7 +1107,7 @@ public final class MainActivity extends Activity {
 
     private void startServiceCompat(Intent it) {
         try {
-            if (ReceiverService.ACTION_START.equals(it.getAction())) startForegroundService(it);
+            if (Build.VERSION.SDK_INT >= 26 && ReceiverService.ACTION_START.equals(it.getAction())) startForegroundService(it);
             else startService(it);
         } catch (Throwable t) {
             showJsToast("服务控制失败：" + t.getMessage());
@@ -1249,14 +1255,13 @@ public final class MainActivity extends Activity {
                             .putExtra(SenderService.EXTRA_RESULT_CODE, res)
                             .putExtra(SenderService.EXTRA_RESULT_DATA, data);
                     startForegroundService(svc);
-                    showJsToast("系统音频内录已就绪（已自动排除本应用回声）");
                 } catch (Throwable t) {
                     MultiRoomManager.getInstance().onMediaProjectionDenied();
                     showJsToast("内录服务启动失败：" + t.getMessage());
                 }
             } else {
                 MultiRoomManager.getInstance().onMediaProjectionDenied();
-                showJsToast("已取消系统投屏授权，可直接使用「无线 ADB 免投屏」");
+                showJsToast("已取消本次系统内录授权");
             }
         } else if (req == REQ_SENDER_WAV && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();

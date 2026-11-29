@@ -26,7 +26,7 @@ export function attachDesktopStage(bridge, stage, app) {
   syncTheme();
   const rows = {
     "row-autostart": ["登录时启动音流", "随 Windows 登录自动启动"],
-    "row-battery": ["系统托盘常驻", "最小化或关闭窗口时继续接收和发送"],
+    "row-battery": ["关闭时保持运行", "开启后，关闭窗口会最小化到任务栏，接收和发送继续运行"],
     "row-notif-access": ["Windows 防火墙", "检查音流监听端口的入站规则"],
   };
   for (const [id, [title, description]] of Object.entries(rows)) {
@@ -50,16 +50,19 @@ export function attachDesktopStage(bridge, stage, app) {
       case "position": stage.syncPosition(data, false); break;
       case "track": {
         const key = `${data.title || ""}::${data.artist || ""}`;
-        if (revision !== data.revision || trackKey !== key || lyricsText !== data.lyrics) {
+        const newTrack = revision !== data.revision ||
+          (data.revision === "sender" && (trackKey !== key || (lyricsText && !data.lyrics)));
+        const newLyrics = newTrack || lyricsText !== data.lyrics;
+        if (newTrack) {
           revision = data.revision;
-          trackKey = key;
-          lyricsText = data.lyrics;
           lyricLine = "";
           artwork = "";
           stage.pushRealtimeLine("", true);
         }
+        trackKey = key;
+        lyricsText = data.lyrics;
         stage.setTrackHeader(data.title, data.artist, data.mode, data.mode);
-        if (data.lyrics) stage.setFullLyrics(parseLrc(data.lyrics), data.positionMs || 0, "完整同步歌词");
+        if (newLyrics && data.lyrics) stage.setFullLyrics(parseLrc(data.lyrics), data.positionMs || 0, "完整同步歌词");
         if (data.lyricLine && lyricLine !== data.lyricLine) {
           stage.pushRealtimeLine(data.lyricLine, false);
           lyricLine = data.lyricLine;

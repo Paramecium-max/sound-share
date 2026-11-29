@@ -150,6 +150,7 @@ std::string u32_host_order_to_ipv4(uint32_t ip) {
 std::vector<NetworkInterface> list_ipv4_interfaces() {
     std::vector<NetworkInterface> result;
 #ifndef _WIN32
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 24
     struct ifaddrs* ifaddr = nullptr;
     if (getifaddrs(&ifaddr) == 0 && ifaddr) {
         for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
@@ -167,6 +168,7 @@ std::vector<NetworkInterface> list_ipv4_interfaces() {
         }
         freeifaddrs(ifaddr);
     }
+#endif
     // Android 11+ blocks netlink RTM_GETLINK in untrusted app sandboxes (getifaddrs -> EACCES).
     // Fall back to SIOCGIFCONF + SIOCGIFFLAGS over an AF_INET datagram socket.
     if (result.empty()) {

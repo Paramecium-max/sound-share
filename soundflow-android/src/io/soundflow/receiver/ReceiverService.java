@@ -11,8 +11,10 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.media.AudioFormat;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -285,6 +287,7 @@ public final class ReceiverService extends Service {
         audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         logFile = new File(getFilesDir(), "receiver.log");
+        configureLegacyAudioOutput();
         SharedPreferences prefs = getSharedPreferences(PREF, MODE_PRIVATE);
         NativeBridge.setAudioSyncOffset(prefs.getInt(PREF_AUDIO_SYNC_OFFSET, 0));
         NativeBridge.setOnsetSensitivity(prefs.getInt(PREF_ONSET_SENSITIVITY, 55));
@@ -293,6 +296,25 @@ public final class ReceiverService extends Service {
         initVolumeReceiver();
         initNetworkCallback();
         eventWorker.post(eventPoller);
+    }
+
+    private void configureLegacyAudioOutput() {
+        if (Build.VERSION.SDK_INT >= 26) return;
+        int halMs = 0;
+        if (audio != null) {
+            try {
+                Object latency = AudioManager.class.getMethod("getOutputLatency", int.class)
+                        .invoke(audio, AudioManager.STREAM_MUSIC);
+                if (latency instanceof Integer) halMs = (Integer) latency;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        }
+        int bytes = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        int trackMs = bytes > 0 ? Math.round(bytes / 192f) : 0;
+        int estimateMs = Math.max(40, Math.min(240, (halMs > 0 ? halMs : 84) + trackMs));
+        NativeBridge.setLegacyAudioOutputLatency(estimateMs);
+        record("opensles_latency", "hal_ms=" + halMs + " track_ms=" + trackMs
+                + " estimated_ms=" + estimateMs);
     }
 
     private void initMediaSession() {
@@ -309,20 +331,24 @@ public final class ReceiverService extends Service {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build();
         mediaSession.setPlaybackToLocal(attrs);
-        focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(change -> {
-                    if (change == AudioManager.AUDIOFOCUS_GAIN) {
-                        focusHeld = true;
-                        dispatchAction("output_resume", 0);
-                    } else {
-                        focusHeld = false;
-                        dispatchAction("suspend", 0);
-                        if (change == AudioManager.AUDIOFOCUS_LOSS) dispatchAction("pause", 0);
-                    }
-                }, main)
-                .build();
+        if (Build.VERSION.SDK_INT >= 26) {
+            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(legacyFocusListener, main)
+                    .build();
+        }
     }
+
+    private final AudioManager.OnAudioFocusChangeListener legacyFocusListener = change -> {
+        if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            focusHeld = true;
+            dispatchAction("output_resume", 0);
+        } else {
+            focusHeld = false;
+            dispatchAction("suspend", 0);
+            if (change == AudioManager.AUDIOFOCUS_LOSS) dispatchAction("pause", 0);
+        }
+    };
 
     private void initVolumeReceiver() {
         volumeReceiver = new BroadcastReceiver() {
@@ -462,7 +488,8 @@ public final class ReceiverService extends Service {
                 : ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
         if (foregroundType == type) return;
         try {
-            startForeground(NOTICE_ID, buildNotification(), type);
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTICE_ID, buildNotification(), type);
+            else startForeground(NOTICE_ID, buildNotification());
             foregroundType = type;
             rememberNotification();
         } catch (Throwable ex) {
@@ -783,7 +810,8 @@ public final class ReceiverService extends Service {
             if (!multicastLock.isHeld()) multicastLock.acquire();
 
             if (wifiLock == null) {
-                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "SoundFlow:lowlatency");
+                wifiLock = wifi.createWifiLock(android.os.Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SoundFlow:lowlatency");
                 wifiLock.setReferenceCounted(false);
             }
             if (!wifiLock.isHeld()) wifiLock.acquire();
@@ -797,7 +825,9 @@ public final class ReceiverService extends Service {
 
     private void acquirePlaybackLocks() {
         if (!focusHeld && audio != null) {
-            focusHeld = audio.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            focusHeld = (Build.VERSION.SDK_INT >= 26 ? audio.requestAudioFocus(focusRequest)
+                    : audio.requestAudioFocus(legacyFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN))
+                    == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
             dispatchAction(focusHeld ? "output_resume" : "suspend", 0);
             if (!focusHeld) lastError = "等待系统音频焦点";
         }
@@ -827,7 +857,8 @@ public final class ReceiverService extends Service {
         main.removeCallbacks(renewPlaybackWakeLock);
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         if (focusHeld && audio != null) {
-            audio.abandonAudioFocusRequest(focusRequest);
+            if (Build.VERSION.SDK_INT >= 26) audio.abandonAudioFocusRequest(focusRequest);
+            else audio.abandonAudioFocus(legacyFocusListener);
             focusHeld = false;
         }
         if (mediaSession != null) mediaSession.setActive(false);
@@ -1027,13 +1058,15 @@ public final class ReceiverService extends Service {
             "reason", "message", "error", "code", "status",
             "title", "artist", "album", "duration_ms", "position_ms",
             "volume", "device_name", "source_name", "format",
-            "sample_rate", "channels", "codec", "media_generation"
+            "sample_rate", "channels", "codec", "media_generation", "api", "synchronization_mode"
     };
 
     private static final String[] SAFE_NATIVE_LOG_METRICS = {
             "round_trip_us", "phase_error_us", "buffered_frames", "pcm_frames_per_second",
             "latency_ms", "output_latency_ms", "arrival_residual_ms", "requested_ms",
-            "actual_frames", "count", "delta"
+            "actual_frames", "count", "delta", "frames", "offset_ms", "total_underflows",
+            "late_dropped_frames", "scheduled_silence_frames", "queue_trim_frames", "pts_resets",
+            "rendered_frames"
     };
 
     private static String sanitizeNativeLogEvent(JSONObject e) {
@@ -1251,7 +1284,8 @@ public final class ReceiverService extends Service {
                     statusText = "正在播放投送音频";
                     acquirePlaybackLocks();
                 } else {
-                    if (newTrack) visualGeneration++;
+                    // The audio session owns the visual generation. Legacy MiPlay metadata
+                    // may change titles on every lyric without changing the audio stream.
                     applyNativeTrack(now);
                 }
                 mediaDirty = true;
@@ -1440,7 +1474,7 @@ public final class ReceiverService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
         String line = mediaTitle.isEmpty() ? statusText : (mediaTitle + " · " + statusText);
-        Notification.Builder b = new Notification.Builder(this, SoundFlowApp.CHANNEL_ID)
+        Notification.Builder b = (Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, SoundFlowApp.CHANNEL_ID) : new Notification.Builder(this))
                 .setSmallIcon(R.drawable.ic_soundflow_notif)
                 .setContentTitle("音流独立音频接收器")
                 .setContentText(line)
@@ -1572,7 +1606,7 @@ public final class ReceiverService extends Service {
         statusText = "接收已停止";
         releasePlaybackLocks();
         updateMediaSessionState();
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopForeground(true);
         foregroundType = 0;
         broadcastMediaEvent();
         broadcastSnapshot();
@@ -1606,7 +1640,9 @@ public final class ReceiverService extends Service {
         if (desired && !destroyed) {
             KeepAliveJobService.schedule(this);
             try {
-                startForegroundService(new Intent(this, ReceiverService.class).setAction(ACTION_START));
+                Intent restart = new Intent(this, ReceiverService.class).setAction(ACTION_START);
+                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(restart);
+                else startService(restart);
             } catch (Throwable ignored) {}
         }
     }
@@ -1644,7 +1680,7 @@ public final class ReceiverService extends Service {
             }
             releaseNetworkLocks();
         });
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopForeground(true);
         foregroundType = 0;
         super.onDestroy();
     }

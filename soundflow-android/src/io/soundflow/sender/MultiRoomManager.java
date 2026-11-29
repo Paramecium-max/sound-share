@@ -96,6 +96,9 @@ public final class MultiRoomManager {
     private volatile String targetAppPkg = "";
     private volatile String targetAppName = "";
     private volatile String captureBackend = "media_projection";
+    private volatile boolean shizukuAudioReady;
+    // SenderService owns the token lifetime. Keep it even while a direct backend is selected.
+    private volatile MediaProjection mediaProjection;
     private volatile boolean muteLocalApp = false;
     private volatile String platformError = "";
     private volatile String activeWavPath = "";
@@ -167,48 +170,95 @@ public final class MultiRoomManager {
             broadcastStateThrottled(true);
         });
         refreshCaptureBackend();
+        Thread captureHealth = new Thread(this::watchCaptureHealth, "SoundFlow-CaptureHealth");
+        captureHealth.setDaemon(true);
+        captureHealth.start();
         new Thread(() -> initOnBackground(this.appContext), "SoundFlow-SenderInit").start();
+    }
+
+    private void watchCaptureHealth() {
+        long nextAdbProbeMs = 0;
+        boolean reportedAdbReady = adbBridge.isDaemonAliveCached();
+        String reportedAdbError = adbBridge.getLastError();
+        String reportedCaptureError = audioEngine.getCaptureError();
+        while (initialized.get()) {
+            long nowMs = android.os.SystemClock.elapsedRealtime();
+            if (nowMs >= nextAdbProbeMs) {
+                nextAdbProbeMs = nowMs + 2000;
+                adbBridge.isDaemonAlive();
+            }
+            boolean adbReady = adbBridge.isDaemonAliveCached();
+            String adbError = adbBridge.getLastError();
+            String captureError = audioEngine.getCaptureError();
+            if (adbReady != reportedAdbReady || !adbError.equals(reportedAdbError)
+                    || !captureError.equals(reportedCaptureError)) {
+                reportedAdbReady = adbReady;
+                reportedAdbError = adbError;
+                reportedCaptureError = captureError;
+                broadcastStateThrottled(true);
+            }
+            try {
+                Thread.sleep(500L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     public synchronized void refreshCaptureBackend() {
         Context ctx = this.appContext;
         if (ctx == null) return;
+        shizukuAudioReady = shizukuBridge.canRoutePlayback();
+        String nextBackend;
         if (PrivilegedAudioPolicyHelper.hasDirectPrivilegedRouting(ctx)) {
-            if (!"privileged_policy".equals(captureBackend) || !audioEngine.hasMediaProjection()) {
-                captureBackend = "privileged_policy";
+            nextBackend = "privileged_policy";
+        } else if (adbBridge.isDaemonAlive()) {
+            nextBackend = "wireless_adb";
+        } else if (shizukuAudioReady) {
+            nextBackend = "shizuku";
+        } else {
+            nextBackend = "media_projection";
+        }
+
+        boolean projectionBackend = "media_projection".equals(nextBackend);
+        boolean sourceExpected = !projectionBackend || mediaProjection != null;
+        if (nextBackend.equals(captureBackend) && audioEngine.hasCaptureSource() == sourceExpected) return;
+        captureBackend = nextBackend;
+        switch (nextBackend) {
+            case "privileged_policy":
                 audioEngine.setPrivilegedPolicyContext(ctx);
-                platformError = "";
                 logSender("已启用系统特权免投屏直抓通道 (AudioPolicy)");
-            }
-            return;
-        }
-        if (adbBridge.isDaemonAlive()) {
-            if (!"wireless_adb".equals(captureBackend) || !audioEngine.hasMediaProjection()) {
-                captureBackend = "wireless_adb";
+                break;
+            case "wireless_adb":
                 audioEngine.setWirelessAdbBridge(ctx, adbBridge);
-                platformError = "";
                 logSender("已启用无线 ADB 免投屏直抓通道 (UID 2000)");
-            }
-            return;
-        }
-        if (shizukuBridge.isAvailable() && shizukuBridge.isGranted()) {
-            if (!"shizuku".equals(captureBackend) || !audioEngine.hasMediaProjection()) {
-                captureBackend = "shizuku";
+                break;
+            case "shizuku":
                 audioEngine.setShizukuBridge(ctx, shizukuBridge);
-                platformError = "";
                 logSender("已启用 Shizuku 免投屏直抓通道 (UID 2000)");
-            }
-            return;
+                break;
+            default:
+                muteLocalApp = false;
+                audioEngine.setMuteLocalApp(false);
+                audioEngine.setMediaProjection(mediaProjection);
+                break;
         }
-        if (!"media_projection".equals(captureBackend)) {
-            captureBackend = "media_projection";
-            audioEngine.revokeMediaProjection(null);
-        }
+        if (sourceExpected) platformError = "";
+        pushEffectiveSystemMetadata(true);
+        reconcileAudioCaptureWorker();
     }
 
     public synchronized void setMuteLocalApp(boolean mute) throws Exception {
+        if (mute && ("media_projection".equals(captureBackend) || !audioEngine.hasCaptureSource()
+                || ("wireless_adb".equals(captureBackend) && !adbBridge.isDaemonAliveCached()))) {
+            throw new IllegalStateException("本机静音需要支持单应用重路由的抓音通道");
+        }
         if (mute && targetAppUid <= 0 && !userExplicitGlobalApp) {
             autoBindCurrentlyPlayingAppIfUnset();
+        }
+        if (mute && targetAppUid <= 0) {
+            throw new IllegalStateException("请先选择一个音源应用");
         }
         if (this.muteLocalApp == mute) return;
         boolean restart = multiroomRunning.get() && uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK;
@@ -363,17 +413,10 @@ public final class MultiRoomManager {
         reconcileAudioCaptureWorker();
     }
 
-    private boolean isLocalMuteTakeoverDesired() {
-        return muteLocalApp
-                && uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK
-                && ("wireless_adb".equals(captureBackend)
-                        || "privileged_policy".equals(captureBackend)
-                        || "shizuku".equals(captureBackend));
-    }
-
     private synchronized void reconcileAudioCaptureWorker() {
         boolean needJavaCapture = uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK
-                && (multiroomRunning.get() || isLocalMuteTakeoverDesired());
+                && audioEngine.hasCaptureSource()
+                && multiroomRunning.get();
         if (!needJavaCapture) {
             audioEngine.stop();
             return;
@@ -383,30 +426,20 @@ public final class MultiRoomManager {
         if (audioEngine.getMode() != AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) {
             audioEngine.setMode(AudioCaptureEngine.MODE_SYSTEM_LOOPBACK, "");
         }
-        // If capture is already running (e.g. local-mute takeover before clicking Start),
-        // keep the active AudioPolicy session uninterrupted instead of tearing it down.
         if (audioEngine.isRunningWith(rate, frames)) {
             return;
         }
         long originUs = System.nanoTime() / 1000L;
-        audioEngine.start(rate, frames, originUs, new AudioCaptureEngine.Callbacks() {
-            @Override
-            public void onPcmFrame(byte[] stereoPcmLe, int sampleFrames, long samplePosition) {
-                if (multiroomRunning.get()) {
-                    nativeSender.pushPcm(stereoPcmLe, sampleFrames);
-                }
-            }
-
-            @Override
-            public void onSpectrum(float[] bands16) {
-                // Native AudioPipeline computes and emits 16-band spectrum events directly.
+        audioEngine.start(rate, frames, originUs, (stereoPcmLe, sampleFrames, samplePosition) -> {
+            if (multiroomRunning.get()) {
+                nativeSender.pushPcm(stereoPcmLe, sampleFrames);
             }
         });
     }
 
     private void pushEffectiveSystemMetadata(boolean broadcast) {
         if (uiSourceMode != AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) return;
-        String fallbackTitle = audioEngine.hasMediaProjection()
+        String fallbackTitle = audioEngine.hasCaptureSource()
                 ? ((targetAppUid > 0 && !targetAppName.isEmpty()) ? ("单应用抓音：" + targetAppName) : "手机全局音频抓取中")
                 : "等待授予音频内录权限";
         String fallbackArtist = (targetAppUid > 0 && !targetAppName.isEmpty())
@@ -429,16 +462,25 @@ public final class MultiRoomManager {
         callNative("media.setMetadata", params);
     }
 
-    synchronized void onProjectionReleased() {
-        audioEngine.stop();
-        audioEngine.revokeMediaProjection(null);
+    synchronized void onProjectionReleased(MediaProjection projection, String reason) {
+        if (projection != mediaProjection) return;
+        mediaProjection = null;
+        refreshCaptureBackend();
+        if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && !audioEngine.hasCaptureSource()) {
+            if (multiroomRunning.get()) stopNativeStreaming();
+            platformError = reason == null ? "" : reason;
+            if (reason != null) logSender(reason);
+        }
+        broadcastStateThrottled(true);
     }
 
     public synchronized void onMediaProjectionGranted(MediaProjection mp) {
-        audioEngine.setMediaProjection(mp);
+        mediaProjection = mp;
+        if ("media_projection".equals(captureBackend)) audioEngine.setMediaProjection(mp);
         platformError = "";
         uiSourceMode = AudioCaptureEngine.MODE_SYSTEM_LOOPBACK;
-        if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && targetAppUid <= 0 && !userExplicitGlobalApp) {
+        refreshCaptureBackend();
+        if (targetAppUid <= 0 && !userExplicitGlobalApp) {
             autoBindCurrentlyPlayingAppIfUnset();
         }
         syncNativeSourceMode();
@@ -446,29 +488,12 @@ public final class MultiRoomManager {
         broadcastStateThrottled(true);
     }
 
-    public void onMediaProjectionDenied() {
-        audioEngine.revokeMediaProjection("未授予系统投屏内录权限，可直接使用「无线 ADB 免投屏」或点击「授权内录」");
-        platformError = audioEngine.getLastError();
-        // Stay on MODE_SYSTEM_LOOPBACK so the user can directly activate Wireless ADB without being kicked back.
-        if (uiSourceMode != AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) {
-            uiSourceMode = AudioCaptureEngine.MODE_TEST_TONE;
-        }
-        syncNativeSourceMode();
-        broadcastStateThrottled(true);
+    public synchronized void onMediaProjectionDenied() {
+        onMediaProjectionDenied("未取得系统内录授权，请点击「授权内录」重试");
     }
 
-    public synchronized void onMediaProjectionRevoked(String reason) {
-        audioEngine.stop();
-        audioEngine.revokeMediaProjection(reason);
-        platformError = reason != null ? reason : "";
-        if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) {
-            uiSourceMode = AudioCaptureEngine.MODE_TEST_TONE;
-            if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && targetAppUid <= 0 && !userExplicitGlobalApp) {
-            autoBindCurrentlyPlayingAppIfUnset();
-        }
-        syncNativeSourceMode();
-        }
-        logSender("系统内录权限已结束: " + platformError);
+    synchronized void onMediaProjectionDenied(String reason) {
+        if (!audioEngine.hasCaptureSource()) platformError = reason;
         broadcastStateThrottled(true);
     }
 
@@ -699,17 +724,18 @@ public final class MultiRoomManager {
 
     public synchronized boolean startMultiroom(boolean lpcm, int sr, int delayMs) {
         if (multiroomRunning.get()) return true;
+        if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) {
+            refreshCaptureBackend();
+            if (!audioEngine.hasCaptureSource()) {
+                platformError = "系统音频内录尚未就绪，请点击「授权内录」后再开始播放";
+                broadcastStateThrottled(true);
+                return false;
+            }
+        }
         UiActionDelegate delegate = this.uiDelegate;
         if (delegate != null) {
             delegate.onSenderWillStartStreaming();
         }
-        if (appContext != null) {
-            try {
-                appContext.startForegroundService(new Intent(appContext, SenderService.class)
-                        .setAction(SenderService.ACTION_START));
-            } catch (Throwable ignored) {}
-        }
-
         if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && targetAppUid <= 0 && !userExplicitGlobalApp) {
             autoBindCurrentlyPlayingAppIfUnset();
         }
@@ -723,14 +749,20 @@ public final class MultiRoomManager {
         String err = resp.optString("error", "");
         if (!err.isEmpty()) {
             platformError = err;
-            if (appContext != null) {
-                try {
-                    appContext.startService(new Intent(appContext, SenderService.class)
-                            .setAction(SenderService.ACTION_STOP));
-                } catch (Throwable ignored) {}
-            }
             pollNativeOnce(true);
             return false;
+        }
+        if (appContext != null) {
+            try {
+                Intent start = new Intent(appContext, SenderService.class).setAction(SenderService.ACTION_START);
+                if (android.os.Build.VERSION.SDK_INT >= 26) appContext.startForegroundService(start);
+                else appContext.startService(start);
+            } catch (RuntimeException e) {
+                callNative("multiroom.stop", null);
+                platformError = "无法启动音频发送服务：" + e.getMessage();
+                pollNativeOnce(true);
+                return false;
+            }
         }
         platformError = "";
         multiroomRunning.set(true);
@@ -749,8 +781,8 @@ public final class MultiRoomManager {
 
     synchronized void stopNativeStreaming() {
         boolean wasRunning = multiroomRunning.getAndSet(false);
-        callNative("multiroom.stop", null);
         reconcileAudioCaptureWorker();
+        callNative("multiroom.stop", null);
         if (wasRunning) {
             logSender("原生全屋同步推流已停止");
         }
@@ -768,6 +800,10 @@ public final class MultiRoomManager {
             if (ctx == null || pkg.isEmpty() || uid == android.os.Process.myUid()
                     || ctx.getPackageManager().getApplicationInfo(pkg, 0).uid != uid) {
                 throw new IllegalArgumentException("音源应用已变化，请刷新列表");
+            }
+            String[] packages = ctx.getPackageManager().getPackagesForUid(uid);
+            if (packages != null && packages.length > 1) {
+                throw new IllegalArgumentException("该应用与其他应用共享音频 UID，系统无法单独隔离它");
             }
             if (label.isEmpty()) label = pkg;
         }
@@ -795,6 +831,10 @@ public final class MultiRoomManager {
         extDurationMs = extPositionMs = 0L;
         extPaused = true;
         audioEngine.setTargetAppUid(uid, label);
+        if (uid <= 0 && muteLocalApp) {
+            muteLocalApp = false;
+            audioEngine.setMuteLocalApp(false);
+        }
         MediaSessionMonitorService.setPreferredPackage(pkg);
         if (restart && !startMultiroom(lpcm, rate, delay)) {
             throw new IllegalStateException(platformError);
@@ -804,9 +844,10 @@ public final class MultiRoomManager {
     }
 
     public String handleRpcRequest(String reqJson) {
+        String id = "0";
         try {
             JSONObject req = new JSONObject(reqJson);
-            String id = req.optString("id", "0");
+            id = req.optString("id", "0");
             String method = req.optString("method", "");
             Object result = Boolean.TRUE;
             String error = null;
@@ -900,7 +941,7 @@ public final class MultiRoomManager {
                     this.platformError = "";
                     refreshCaptureBackend();
                     audioEngine.setMode(mode, param);
-                    if (mode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && !audioEngine.hasMediaProjection()) {
+                    if (mode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && !audioEngine.hasCaptureSource()) {
                         if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK && targetAppUid <= 0 && !userExplicitGlobalApp) {
                             autoBindCurrentlyPlayingAppIfUnset();
                         }
@@ -945,7 +986,7 @@ public final class MultiRoomManager {
                             : adbBridge.connectAndStartDaemon(appContext, port);
                     refreshCaptureBackend();
                     if (!ok) {
-                        error = adbBridge.getLastError();
+                        error = adbErrorForUser();
                     } else {
                         if (targetAppUid <= 0 && !userExplicitGlobalApp) {
                             autoBindCurrentlyPlayingAppIfUnset();
@@ -963,11 +1004,12 @@ public final class MultiRoomManager {
                     break;
                 }
                 case "adb.disconnect": {
-                    if (muteLocalApp && "wireless_adb".equals(captureBackend)) {
-                        try { setMuteLocalApp(false); } catch (Exception ignored) {}
-                    }
                     adbBridge.disconnect(appContext);
                     refreshCaptureBackend();
+                    if (uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK
+                            && multiroomRunning.get() && !audioEngine.hasCaptureSource()) {
+                        stopMultiroom();
+                    }
                     result = buildStateJson();
                     broadcastStateThrottled(true);
                     break;
@@ -1046,13 +1088,22 @@ public final class MultiRoomManager {
             try {
                 return new JSONObject()
                         .put("type", "rpc")
-                        .put("id", "0")
+                        .put("id", id)
                         .put("error", e.getMessage() != null ? e.getMessage() : "bad_request")
                         .toString();
             } catch (Exception ignored) {
                 return "{\"type\":\"rpc\",\"id\":\"0\",\"error\":\"bad_request\"}";
             }
         }
+    }
+
+    private String adbErrorForUser() {
+        String error = adbBridge.getLastError();
+        if (!error.isEmpty() && "media_projection".equals(captureBackend)) {
+            if (mediaProjection != null) return error + "。系统内录已授权，可直接开始发送";
+            if (adbBridge.isRoutingDenied()) return error + "，可点击「授权内录」";
+        }
+        return error;
     }
 
     public synchronized JSONObject buildStateJson() throws Exception {
@@ -1062,30 +1113,34 @@ public final class MultiRoomManager {
                                   : (preferLpcm ? "LPCM" : "AAC_LC"));
         base.put("sampleRate", running ? base.optInt("sampleRate", sampleRate) : sampleRate);
         base.put("sourceMode", uiSourceMode);
-        base.put("hasProjection", audioEngine.hasMediaProjection());
+        base.put("hasProjection", mediaProjection != null);
         base.put("captureBackend", captureBackend);
         boolean shizukuAvail = shizukuBridge.isAvailable();
         boolean shizukuGrant = shizukuBridge.isGranted();
-        boolean adbActive = "wireless_adb".equals(captureBackend) || adbBridge.isDaemonAliveCached();
+        boolean adbActive = adbBridge.isDaemonAliveCached();
         boolean muteSupported = "privileged_policy".equals(captureBackend)
-                || "wireless_adb".equals(captureBackend)
+                || ("wireless_adb".equals(captureBackend) && adbActive)
                 || "shizuku".equals(captureBackend);
         base.put("shizukuAvailable", shizukuAvail);
         base.put("shizukuGranted", shizukuGrant);
+        base.put("shizukuAudioReady", shizukuAudioReady);
         base.put("adbDaemonActive", adbActive);
+        base.put("adbRoutingDenied", adbBridge.isRoutingDenied());
         base.put("adbPort", adbBridge.getConfiguredPort());
-        base.put("adbLastError", adbBridge.getLastError());
+        base.put("adbLastError", adbErrorForUser());
         base.put("adbPairingSupported", android.os.Build.VERSION.SDK_INT >= 30);
         base.put("adbPairingSuggested", adbBridge.shouldSuggestPairing());
         base.put("muteLocalApp", muteLocalApp);
         base.put("muteLocalSupported", muteSupported);
-        base.put("muteLocalHint", muteSupported ? "" : "点击开关或「无线 ADB 免投屏」连接本机调试端口即可开启单应用本机消音");
         base.put("targetAppUid", targetAppUid);
         base.put("targetAppPkg", targetAppPkg);
         base.put("targetAppName", targetAppName);
         base.put("notificationAccessGranted", MediaSessionMonitorService.isNotificationAccessGranted(appContext));
-        String nativeErr = base.optString("lastError", "");
-        base.put("lastError", !platformError.isEmpty() ? platformError : nativeErr);
+        String error = platformError;
+        if (error.isEmpty() && uiSourceMode == AudioCaptureEngine.MODE_SYSTEM_LOOPBACK) {
+            error = audioEngine.getCaptureError();
+        }
+        base.put("lastError", error.isEmpty() ? base.optString("lastError", "") : error);
 
         JSONObject track = base.optJSONObject("track");
         if (track == null) {
@@ -1239,7 +1294,7 @@ public final class MultiRoomManager {
             final String selectedPkg = this.targetAppPkg;
             List<JSONObject> sorted = new ArrayList<>(byPkg.values());
             Collator collator = Collator.getInstance(Locale.CHINA);
-            sorted.sort((a, b) -> {
+            Collections.sort(sorted, (a, b) -> {
                 boolean ap = a.optBoolean("playing", false);
                 boolean bp = b.optBoolean("playing", false);
                 if (ap != bp) return ap ? -1 : 1;

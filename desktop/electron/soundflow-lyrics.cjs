@@ -8,6 +8,51 @@ const isTimed = (text) => typeof text === 'string' && text.length <= 1024 * 1024
 const cachePattern = /^[0-9a-f]{64}\.lrc$/;
 const KUWO_XOR_KEY = Buffer.from('yeelion', 'ascii');
 
+function mergeReceiverTrack(previous, event, protocol) {
+  let { title = '', artist = '', album = '' } = event;
+  title = title?.trim() || '';
+  artist = artist?.trim() || '';
+  album = album?.trim() || '';
+  const lyrics = isTimed(event.lyrics) ? event.lyrics : '';
+  let lyricLine = event.lyric_line?.trim() || '';
+  const id = event.track_id && !event.track_id.startsWith('metadata:') ? event.track_id : '';
+  const sameProtocol = previous.protocol === protocol;
+  const comparableIds = Boolean(sameProtocol && id && previous.id);
+  const differentId = comparableIds && id !== previous.id;
+  const legacy = protocol === 'miplay' && !lyrics && !lyricLine &&
+    !/^(process|wav):/.test(album);
+  const legacyTitle = legacy && [sameProtocol && !differentId ? previous.title : '', album]
+    .find((name) => name && artist.startsWith(`${name}-`));
+  if (legacyTitle) {
+    artist = artist.slice(legacyTitle.length + 1).trim();
+    const titleWithArtist = title.startsWith(legacyTitle) && /^\s*[-–—]\s*/.test(title.slice(legacyTitle.length));
+    if (title && title !== legacyTitle && !titleWithArtist) {
+      lyricLine = title;
+    }
+    title = legacyTitle;
+  }
+  const changed = !sameProtocol || (comparableIds ? differentId :
+    Boolean((title && title !== previous.title) || (artist && previous.artist && artist !== previous.artist)));
+  const retained = changed ? {} : previous;
+  const position = event.position_ms;
+  const placeholder = legacyTitle && position === 0 && !changed && retained.positionMs > 0;
+  return {
+    changed,
+    track: {
+      id: id || retained.id,
+      protocol,
+      title: title || retained.title || album,
+      artist: artist || retained.artist || '',
+      album: album || retained.album || '',
+      artwork: event.artwork || retained.artwork,
+      lyrics: lyrics || retained.lyrics || '',
+      lyricLine: lyricLine || retained.lyricLine || '',
+      durationMs: event.duration_ms > 0 ? event.duration_ms : (retained.durationMs ?? 0),
+      positionMs: Number.isSafeInteger(position) && position >= 0 && !placeholder ? position : (retained.positionMs ?? 0),
+    },
+  };
+}
+
 function parseLrcTagMs(tag) {
   const colon = tag.indexOf(':');
   if (colon <= 0 || colon + 1 >= tag.length) return -1;
@@ -257,7 +302,112 @@ async function lookupKuwoH5ByMusicId(musicId, track, signal) {
   return null;
 }
 
-async function lookupNeteaseOnline(track, signal) {
+function parseLrcMeta(rawText) {
+  const meta = { title: '', artist: '', album: '' };
+  if (typeof rawText !== 'string' || !rawText) return meta;
+  const ti = rawText.match(/^\[ti:([^\]]*)\]/im);
+  const ar = rawText.match(/^\[ar:([^\]]*)\]/im);
+  const al = rawText.match(/^\[al:([^\]]*)\]/im);
+  if (ti) meta.title = ti[1].trim();
+  if (ar) meta.artist = ar[1].trim();
+  if (al) meta.album = al[1].trim();
+  return meta;
+}
+
+function injectLrcMetaHeaders(rawText, track) {
+  if (typeof rawText !== 'string' || !rawText) return rawText;
+  const existing = parseLrcMeta(rawText);
+  const headers = [];
+  if (!existing.title && track?.title) headers.push(`[ti:${String(track.title).trim()}]`);
+  if (!existing.artist && track?.artist) headers.push(`[ar:${String(track.artist).trim()}]`);
+  if (!existing.album && track?.album) headers.push(`[al:${String(track.album).trim()}]`);
+  return headers.length ? `${headers.join('\n')}\n${rawText}` : rawText;
+}
+
+async function fetchArtworkDataUrl(picUrl, signal) {
+  const rawUrl = String(picUrl || '').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) return '';
+  try {
+    const parsedUrl = new URL(rawUrl);
+    if (/\.music\.126\.net$/i.test(parsedUrl.hostname) && !parsedUrl.searchParams.has('param')) {
+      parsedUrl.searchParams.set('param', '512y512');
+    }
+    const response = await fetch(parsedUrl.toString(), {
+      signal,
+      headers: {
+        Referer: 'https://music.163.com',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) SoundFlow/1.2.3',
+      },
+    });
+    if (!response.ok) return '';
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    const mime = ct.startsWith('image/') ? ct.split(';')[0].trim() : 'image/jpeg';
+    const reader = response.body.getReader();
+    let total = 0;
+    const maxBytes = 512 * 1024;
+    const chunks = [];
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) return '';
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel();
+    }
+    if (total < 128) return '';
+    const buf = Buffer.concat(chunks);
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return '';
+  }
+}
+
+async function lookupNeteaseById(songId, track, signal) {
+  const cleanId = String(songId || '').trim();
+  if (!/^\d+$/.test(cleanId)) return null;
+  const headers = {
+    Referer: 'https://music.163.com',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+  };
+  let lyrics = '';
+  let title = track?.title || '';
+  let artist = track?.artist || '';
+  let album = track?.album || '';
+  let picUrl = track?.picUrl || '';
+  let durationMs = Number(track?.durationMs) > 0 ? Number(track.durationMs) : 0;
+
+  try {
+    const lyricUrl = `https://music.163.com/api/song/lyric?os=pc&id=${cleanId}&lv=-1&tv=-1`;
+    const lyricJson = await fetchJsonWithLimit(lyricUrl, { signal, headers });
+    const rawLrc = lyricJson?.lrc?.lyric;
+    if (isTimed(rawLrc)) lyrics = rawLrc;
+  } catch {}
+
+  if (!album || !picUrl || durationMs <= 0) {
+    try {
+      const detailUrl = `https://music.163.com/api/song/detail/?id=${cleanId}&ids=%5B${cleanId}%5D`;
+      const detailJson = await fetchJsonWithLimit(detailUrl, { signal, headers });
+      const song = Array.isArray(detailJson?.songs) ? detailJson.songs[0] : null;
+      if (song) {
+        if (!title && song.name) title = song.name;
+        if (!artist && Array.isArray(song.artists) && song.artists.length) {
+          artist = song.artists.map((a) => a?.name).filter(Boolean).join(' / ');
+        }
+        if (!album && song.album?.name) album = song.album.name;
+        if (!picUrl && song.album?.picUrl) picUrl = song.album.picUrl;
+        if (durationMs <= 0 && Number(song.duration) > 0) durationMs = Number(song.duration);
+      }
+    } catch {}
+  }
+
+  if (!lyrics && !album && !picUrl && durationMs <= 0) return null;
+  return { title, artist, album, picUrl, durationMs, lyrics, lyricSource: 'netease-id', songId: cleanId };
+}
+
+async function lookupNeteaseOnline(track, signal, strict = false) {
   if (!track?.title?.trim()) return null;
   try {
     const q = [track.title.trim(), (track.artist || '').trim()].filter(Boolean).join(' ');
@@ -274,11 +424,17 @@ async function lookupNeteaseOnline(track, signal) {
     if (!Array.isArray(songs) || !songs.length) return null;
     const wantTitle = normalizeName(track.title);
     const wantArtist = normalizeName(track.artist);
-    const matched = songs.find((s) => {
+    const matches = songs.filter((s) => {
       const sTitle = normalizeName(s?.name);
-      const sArtist = Array.isArray(s?.ar) ? s.ar.map((a) => normalizeName(a?.name)).join(',') : '';
-      return sTitle === wantTitle && (!wantArtist || sArtist.includes(wantArtist));
-    }) || songs.find((s) => normalizeName(s?.name) === wantTitle) || null;
+      const artists = Array.isArray(s?.ar) ? s.ar.map((a) => normalizeName(a?.name)) : [];
+      if (sTitle !== wantTitle) return false;
+      if (!strict) return !wantArtist || artists.join(',').includes(wantArtist);
+      return wantArtist && (artists.includes(wantArtist) || artists.join('/') === wantArtist) &&
+        (!track.album || normalizeName(s.al?.name) === normalizeName(track.album)) &&
+        (!track.durationMs || Math.abs(Number(s.dt) - track.durationMs) <= 2000);
+    });
+    const matched = strict ? (matches.length === 1 ? matches[0] : null)
+      : matches[0] || songs.find((s) => normalizeName(s?.name) === wantTitle);
     if (!matched?.id) return null;
 
     const lyricUrl = `https://music.163.com/api/song/lyric?os=pc&id=${matched.id}&lv=-1&tv=-1`;
@@ -290,13 +446,20 @@ async function lookupNeteaseOnline(track, signal) {
       },
     });
     const rawLrc = lyricJson?.lrc?.lyric;
-    if (!isTimed(rawLrc)) return null;
+    const validLrc = isTimed(rawLrc) ? rawLrc : '';
+    const album = matched.al?.name || track.album || '';
+    const picUrl = matched.al?.picUrl || track.picUrl || '';
+    const durationMs = Number(matched.dt) > 0 ? Number(matched.dt) : (Number(track.durationMs) || 0);
+    if (!validLrc && !album && !picUrl) return null;
     return {
       title: matched.name || track.title,
-      artist: (Array.isArray(matched.ar) && matched.ar[0]?.name) || track.artist || '',
-      album: matched.al?.name || track.album || '',
-      durationMs: Number(matched.dt) > 0 ? Number(matched.dt) : 0,
-      lyrics: rawLrc,
+      artist: (Array.isArray(matched.ar) && matched.ar.map((a) => a?.name).filter(Boolean).join(' / ')) || track.artist || '',
+      album,
+      picUrl,
+      durationMs,
+      lyrics: validLrc,
+      lyricSource: 'netease-search',
+      songId: String(matched.id),
     };
   } catch {
     return null;
@@ -312,7 +475,10 @@ class DesktopLyrics {
   file(track) {
     if (!track.title?.trim()) return null;
     const normalized = [track.title, track.artist || ''].map((part) => part.trim().toLowerCase());
-    const key = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+    const identity = /^\d+$/.test(String(track.neteaseSongId || '')) ? ['netease-id', String(track.neteaseSongId)]
+      : track.source === 'cloudmusic' ? ['netease-title', ...normalized, normalizeName(track.album), track.durationMs || 0]
+        : normalized;
+    const key = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
     return path.join(this.directory, key + '.lrc');
   }
 
@@ -339,10 +505,11 @@ class DesktopLyrics {
     if (!isTimed(text)) throw new Error('没有找到有效的 LRC 时间戳');
     const file = this.file(track);
     if (!file) return;
+    const enrichedText = injectLrcMetaHeaders(text, track);
     return this.mutate(async () => {
       await fs.mkdir(this.directory, { recursive: true });
       const temporary = file + '.tmp';
-      await fs.writeFile(temporary, text, 'utf8');
+      await fs.writeFile(temporary, enrichedText, 'utf8');
       await fs.rename(temporary, file);
     });
   }
@@ -359,7 +526,14 @@ class DesktopLyrics {
   }
 
   async lookupRich(track, signal) {
-    if (!track?.title?.trim() && !track?.kuwoMusicId) return null;
+    if (!track?.title?.trim() && !track?.kuwoMusicId && !track?.neteaseSongId) return null;
+
+    if (track.neteaseSongId) {
+      return lookupNeteaseById(track.neteaseSongId, track, signal);
+    }
+    if (track.source === 'cloudmusic') {
+      return lookupNeteaseOnline(track, signal, true);
+    }
 
     // 1. Local Kuwo KW_SEARCH_LYRIC encrypted .dat cache (offline instant)
     const localKuwo = await lookupKuwoLocalCache(track);
@@ -383,7 +557,7 @@ class DesktopLyrics {
       if (h5?.lyrics) return h5;
     }
 
-    // 3. NetEase Cloud Music search + lyric fallback
+    // 3. NetEase Cloud Music search + lyric fallback (also returns album/picUrl/durationMs)
     const netease = await lookupNeteaseOnline(track, signal);
     if (netease?.lyrics) return netease;
 
@@ -393,12 +567,13 @@ class DesktopLyrics {
       return {
         title: track.title || '',
         artist: track.artist || '',
-        album: track.album || '',
-        durationMs: track.durationMs || 0,
+        album: netease?.album || track.album || '',
+        picUrl: netease?.picUrl || track.picUrl || '',
+        durationMs: netease?.durationMs || track.durationMs || 0,
         lyrics: lrclibText,
       };
     }
-    return null;
+    return netease || null;
   }
 
   async lookupLrclib(track, signal) {
@@ -428,7 +603,10 @@ class DesktopLyrics {
 module.exports = {
   DesktopLyrics,
   isTimed,
+  mergeReceiverTrack,
   parseLrcLines,
+  parseLrcMeta,
   lrcLineAt,
   decodeKuwoSearchLyricDat,
+  fetchArtworkDataUrl,
 };

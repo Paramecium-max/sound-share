@@ -460,7 +460,7 @@ export function initSenderController({
     syncAppSelectSelection();
 
     const isDirectPrivileged = state.captureBackend === "privileged_policy"
-      || state.captureBackend === "wireless_adb"
+      || (state.captureBackend === "wireless_adb" && state.adbDaemonActive)
       || state.captureBackend === "shizuku";
     const isAndroidHost = window.SoundFlowBridge?.platform !== "win32";
     if (muteLocalRow) {
@@ -468,12 +468,15 @@ export function initSenderController({
     }
     if (muteLocalSwitch) {
       muteLocalSwitch.setAttribute("aria-checked", String(!!state.muteLocalApp));
-      muteLocalSwitch.disabled = !isAndroidHost && !state.muteLocalSupported && !state.muteLocalApp;
+      muteLocalSwitch.disabled = isAndroidHost
+        ? !singleAppActive || !state.muteLocalSupported
+        : !state.muteLocalSupported && !state.muteLocalApp;
     }
     if (adbBtn) {
       const showAdb = isAndroidHost && state.captureBackend !== "privileged_policy";
       adbBtn.style.display = showAdb ? "inline-flex" : "none";
-      adbBtn.textContent = state.adbDaemonActive ? "ADB 直抓已就绪" : "无线 ADB 免投屏";
+      adbBtn.textContent = state.adbDaemonActive ? "ADB 直抓已就绪"
+        : state.adbRoutingDenied ? "检查 ADB 权限" : "无线 ADB 免投屏";
     }
     if (shizukuBtn) {
       const showShizuku = isAndroidHost && !isDirectPrivileged && !!state.shizukuAvailable && !state.shizukuGranted;
@@ -487,14 +490,19 @@ export function initSenderController({
             ? "无线 ADB 直抓 · 免投屏"
             : "Shizuku 直抓 · 免投屏";
         muteLocalDesc.textContent = singleAppActive
-          ? `${badge} · 仅在全屋音箱发声，本机其他应用照常外放`
-          : `${badge} · 开启后拦截媒体外放仅走全屋音箱`;
+          ? `${badge} · 开启后，仅在发送期间让所选应用从全屋音箱发声`
+          : `${badge} · 选择一个音源应用后可开启本机静音`;
       } else if (state.muteLocalSupported) {
         muteLocalDesc.textContent = singleAppActive
           ? "仅在全屋音箱发声，电脑本地其他应用照常外放"
           : "需选择单个目标应用后可仅对该应用开启本机消音";
+      } else if (isAndroidHost && (state.hasProjection || state.adbRoutingDenied)) {
+        const source = singleAppActive ? "单应用内录" : "应用内录";
+        muteLocalDesc.textContent = state.hasProjection
+          ? `${source} · 本机同响`
+          : `授权后可使用${source} · 本机同响`;
       } else {
-        muteLocalDesc.textContent = state.muteLocalHint || "点击「无线 ADB 免投屏」连接本机调试端口即可开启单应用本机消音";
+        muteLocalDesc.textContent = state.muteLocalHint || "无线 ADB 支持单应用重路由时，可开启本机静音";
       }
     }
     if (guardAdbDesc) {
@@ -514,9 +522,12 @@ export function initSenderController({
       btnAdbDisconnect.style.display = state.adbDaemonActive ? "inline-flex" : "none";
     }
     if (guardShizukuDesc && guardShizukuIcon) {
-      if (state.shizukuGranted) {
+      if (state.shizukuAudioReady) {
         guardShizukuDesc.textContent = "已授权 · Shizuku 免投屏直抓通道可用";
         guardShizukuIcon.className = "row-icon green";
+      } else if (state.shizukuGranted) {
+        guardShizukuDesc.textContent = "已授权 Shizuku · ADB 音频路由权限不可用";
+        guardShizukuIcon.className = "row-icon orange";
       } else if (state.shizukuAvailable) {
         guardShizukuDesc.textContent = "已检测到 Shizuku 服务 · 点击发起授权";
         guardShizukuIcon.className = "row-icon orange";
@@ -804,10 +815,6 @@ export function initSenderController({
 
   muteLocalSwitch?.addEventListener("click", async () => {
     const next = !state.muteLocalApp;
-    if (next && !state.muteLocalSupported && window.SoundFlowBridge?.platform !== "win32") {
-      await connectWirelessAdb(true);
-      return;
-    }
     muteLocalSwitch.setAttribute("aria-checked", String(next));
     const res = await rpcAsync("source.setMuteLocalApp", { muteLocalApp: next });
     if (res?.error) {

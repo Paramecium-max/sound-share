@@ -14,7 +14,9 @@ public final class BootReceiver extends BroadcastReceiver {
         if (!prefs.getBoolean("enabled", false)) return;
         KeepAliveJobService.schedule(context);
         try {
-            context.startForegroundService(new Intent(context, ReceiverService.class).setAction(ReceiverService.ACTION_START));
+            Intent start = new Intent(context, ReceiverService.class).setAction(ReceiverService.ACTION_START);
+            if (android.os.Build.VERSION.SDK_INT >= 26) context.startForegroundService(start);
+            else context.startService(start);
         } catch (Throwable t) {
             // Android 14/15 may block background FGS without battery exemption; JobScheduler & service.d handle recovery.
             Log.w(ReceiverService.TAG, "Boot FGS deferred: " + t.getMessage());

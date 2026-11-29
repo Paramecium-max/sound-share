@@ -138,30 +138,37 @@ public final class WirelessAdbClient implements AutoCloseable {
         }
     }
 
-    public String execShell(String command, int timeoutMs) throws IOException {
-        socket.setSoTimeout(Math.max(1000, timeoutMs));
+    public void launchDaemon(String command) throws IOException {
+        socket.setSoTimeout(8000);
         int localId = nextLocalId++;
         byte[] dest = ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8);
         sendMessage(A_OPEN, localId, 0, dest);
 
-        int remoteId = -1;
-        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
-        while (true) {
-            AdbMessage msg = readMessage();
-            if (msg.command == A_OKAY && msg.arg1 == localId) {
-                if (remoteId < 0) remoteId = msg.arg0;
-            } else if (msg.command == A_WRTE && msg.arg1 == localId) {
-                if (remoteId < 0) remoteId = msg.arg0;
-                if (msg.payload.length > 0) outBuf.write(msg.payload);
-                sendMessage(A_OKAY, localId, remoteId, new byte[0]);
-            } else if (msg.command == A_CLSE && msg.arg1 == localId) {
-                if (remoteId >= 0) {
-                    try { sendMessage(A_CLSE, localId, remoteId, new byte[0]); } catch (IOException ignored) {}
-                }
-                break;
-            }
+        AdbMessage opened = readMessage();
+        if (opened.command != A_OKAY || opened.arg1 != localId) {
+            throw new IOException("ADB 拒绝启动音频守护进程");
         }
-        return outBuf.toString(StandardCharsets.UTF_8.name());
+        int remoteId = opened.arg0;
+        socket.setSoTimeout(0);
+        Thread reader = new Thread(() -> {
+            try {
+                while (true) {
+                    AdbMessage msg = readMessage();
+                    if (msg.arg1 != localId) continue;
+                    if (msg.command == A_WRTE) {
+                        sendMessage(A_OKAY, localId, remoteId, new byte[0]);
+                    } else if (msg.command == A_CLSE) {
+                        sendMessage(A_CLSE, localId, remoteId, new byte[0]);
+                        break;
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                close();
+            }
+        }, "SoundFlow-LegacyAdbShell");
+        reader.setDaemon(true);
+        reader.start();
     }
 
     private void sendMessage(int command, int arg0, int arg1, byte[] payload) throws IOException {

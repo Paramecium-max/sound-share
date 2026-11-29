@@ -6,7 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { promisify } = require('node:util');
 const { SmtcBridge } = require('./smtc_bridge.cjs');
-const { DesktopLyrics, isTimed, parseLrcLines, lrcLineAt } = require('./soundflow-lyrics.cjs');
+const { DesktopLyrics, isTimed, mergeReceiverTrack, parseLrcLines, parseLrcMeta, lrcLineAt, fetchArtworkDataUrl } = require('./soundflow-lyrics.cjs');
 const { SoundFlowNative } = require('./soundflow-native.cjs');
 
 const APP_URL = 'https://app.soundflow.local/index.html';
@@ -24,6 +24,8 @@ let senderTab = false;
 let senderStage = false;
 let lastSenderPoll = 0;
 let lastSenderRender = 0;
+let lastSenderSyncLog = 0;
+let lastSenderRunning = false;
 let publishedSenderSnapshot = '';
 const SENDER_RENDER_INTERVAL_MS = 200;
 let target = null;
@@ -34,6 +36,7 @@ let localLrc = '';
 let lyricLookup;
 let senderLrc = '';
 let senderLrcLines = [];
+let senderArtwork = '';
 let senderLyricLookup = null;
 let senderTrackSig = '';
 let senderLastLine = '';
@@ -106,7 +109,9 @@ function publishSystem() {
 }
 
 function openWindow() {
-  window.show();
+  if (!window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  else window.show();
   window.focus();
 }
 
@@ -243,6 +248,8 @@ function receiverEvent(event) {
       'stage', 'message', 'error', 'reason', 'round_trip_us', 'phase_error_us',
       'frequency_ppm', 'latency_ms', 'output_latency_ms', 'buffered_frames',
       'pcm_frames_per_second', 'synchronization_mode', 'queue_delay_ms', 'arrival_residual_ms',
+      'media_generation', 'lock_miss_callbacks', 'underrun_frames', 'scheduled_silence_frames',
+      'buffer_wait_frames', 'late_dropped_frames', 'pts_resets',
     ]) {
       if (event[k] !== undefined && event[k] !== null && event[k] !== '') metrics[k] = event[k];
     }
@@ -271,19 +278,15 @@ function receiverEvent(event) {
       }
       break;
     case 'media_info': {
-      const changed = event.title !== track.title || event.artist !== track.artist || track.protocol !== protocol;
+      const { changed, track: next } = mergeReceiverTrack(track, event, protocol);
       if (changed) { trackRevision++; localLrc = ''; }
-      track = {
-        title: event.title, artist: event.artist, artwork: event.artwork, protocol,
-        lyrics: isTimed(event.lyrics) ? event.lyrics : '', lyricLine: event.lyric_line,
-        album: event.album, durationMs: event.duration_ms, positionMs: event.position_ms ?? track.positionMs ?? 0,
-      };
+      track = next;
       publishTrack();
       if (changed) refreshLyrics();
       break;
     }
     case 'progress':
-      if (receiver.protocol === protocol) {
+      if (receiver.protocol === protocol && Number.isSafeInteger(event.position_ms) && event.position_ms >= 0) {
         track.positionMs = event.position_ms;
         if (!senderStage) send('position', track.positionMs);
       }
@@ -310,12 +313,22 @@ function publishSenderState() {
       muteLocalHint: sender.muteLocalHint || '',
       targetAppUid: target?.uid ?? -1, targetAppPkg: target?.packageName ?? '',
       targetAppName: target?.label ?? '',
-      track: sender.track ? { ...sender.track, hasLyrics: Boolean(senderLrc || sender.track.hasLyrics) } : undefined,
+      track: sender.track ? {
+        ...sender.track,
+        artwork: senderArtwork || sender.track.artwork || '',
+        hasLyrics: Boolean(senderLrc || sender.track.hasLyrics),
+      } : undefined,
     },
   });
   if (senderStage) {
-    send('track', { ...sender.track, lyrics: senderLrc || sender.track?.lyrics, revision: 'sender', mode: '全屋发送' });
-    send('playing', sender.multiroomRunning && !sender.track?.paused);
+    send('track', {
+      ...sender.track,
+      artwork: senderArtwork || sender.track?.artwork || '',
+      lyrics: senderLrc || sender.track?.lyrics,
+      revision: 'sender',
+      mode: '全屋发送',
+    });
+    send('playing', sender.multiroomRunning && !sender.track?.paused && !smtc?.lastTrack?.paused);
   }
 }
 
@@ -330,6 +343,16 @@ async function poll() {
     if (data.sender) {
       lastSenderPoll = Date.now();
       sender = data.sender.data;
+      const runningNow = Boolean(sender?.multiroomRunning);
+      if (runningNow !== lastSenderRunning || (runningNow && lastSenderPoll - lastSenderSyncLog >= 30000)) {
+        lastSenderRunning = runningNow;
+        lastSenderSyncLog = lastSenderPoll;
+        const activeDevs = (sender?.devices || []).filter((d) => d.inGroup || d.rtspStreaming).map((d) => ({
+          name: d.name, ip: d.ip, rtsp: d.rtspStreaming, latMs: d.reportedLatencyMs,
+          biasMs: d.delayBiasMs, syncPkts: d.syncPackets, errUs: d.residualErrorUs, drop: d.droppedFrames,
+        }));
+        log(`[sender] multiroom=${runningNow} codec=${sender?.codec} delayMs=${sender?.basePlayDelayMs} timerPort=${sender?.timerServicePort} devs=${JSON.stringify(activeDevs)}`);
+      }
       // Real-time audio and control events keep their existing polling cadence.
       // Device counters can change each poll, so bound full renderer updates separately.
       if (lastSenderPoll - lastSenderRender >= SENDER_RENDER_INTERVAL_MS) {
@@ -581,7 +604,7 @@ async function handle(method, args) {
 app.setName('SoundFlow');
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (window) openWindow(); });
+  app.on('second-instance', openWindow);
   app.whenReady().then(async () => {
     const appData = app.getPath('userData');
     fs.mkdirSync(appData, { recursive: true });
@@ -601,6 +624,7 @@ else {
           senderLyricLookup?.abort();
           senderLrc = '';
           senderLrcLines = [];
+          senderArtwork = '';
           senderLastLine = '';
           senderRequest('media.setMetadata', {
             title: '', artist: '', album: '', lyrics: '', lyricLine: '',
@@ -610,13 +634,15 @@ else {
         return;
       }
 
-      const sig = `${current.title}|${current.artist || ''}`;
+      const sig = `${current.title}|${current.artist || ''}|${current.neteaseSongId || ''}`;
       const trackChanged = sig !== senderTrackSig;
       if (trackChanged) {
         senderTrackSig = sig;
+        log(`[smtc] track change detected source=${current.source || 'smtc'} title="${current.title}" artist="${current.artist || ''}" songId=${current.neteaseSongId || '-'}`);
         senderLyricLookup?.abort();
         senderLrc = '';
         senderLrcLines = [];
+        senderArtwork = '';
         senderLastLine = '';
 
         senderRequest('media.setMetadata', {
@@ -627,7 +653,7 @@ else {
           durationMs: current.durationMs || 0,
           lyrics: '',
           lyricLine: '',
-          sourceName: target?.label ?? 'Windows 音频',
+          sourceName: target?.label ?? (current.source === 'cloudmusic' ? '网易云音乐' : 'Windows 音频'),
           broadcast: true,
         }).catch((error) => log(error.message));
 
@@ -637,35 +663,53 @@ else {
           title: current.title,
           artist: current.artist || '',
           album: current.album || '',
+          picUrl: current.picUrl || '',
           durationMs: current.durationMs || 0,
           kuwoMusicId: current.kuwoMusicId || '',
+          neteaseSongId: current.neteaseSongId || '',
         };
         (async () => {
           let lrcText = await lyrics.read(queryTrack);
           let enrichedAlbum = queryTrack.album;
           let enrichedDur = queryTrack.durationMs;
-          if (!lrcText && !lookupCtrl.signal.aborted) {
+          let enrichedPicUrl = queryTrack.picUrl;
+          if (lrcText && !enrichedAlbum) {
+            const cachedMeta = parseLrcMeta(lrcText);
+            if (cachedMeta.album) enrichedAlbum = cachedMeta.album;
+          }
+          const needLookup = !lrcText || !enrichedAlbum || enrichedDur <= 0 || !enrichedPicUrl;
+          if (needLookup && !lookupCtrl.signal.aborted) {
             const timeout = AbortSignal.timeout(6500);
             const rich = await lyrics.lookupRich(queryTrack, AbortSignal.any([lookupCtrl.signal, timeout]));
             if (rich) {
-              if (rich.lyrics && isTimed(rich.lyrics)) {
+              if (!lrcText && rich.lyrics && isTimed(rich.lyrics)) {
                 lrcText = rich.lyrics;
-                await lyrics.write(queryTrack, lrcText).catch(() => {});
+                await lyrics.write({ ...queryTrack, album: rich.album || enrichedAlbum }, lrcText).catch(() => {});
                 await publishLyricCount().catch(() => {});
               }
               if (rich.album && !enrichedAlbum) enrichedAlbum = rich.album;
               if (rich.durationMs > 0 && !enrichedDur) enrichedDur = rich.durationMs;
-              smtc.updateEnrichedMeta({ album: enrichedAlbum, durationMs: enrichedDur });
+              if (rich.picUrl && !enrichedPicUrl) enrichedPicUrl = rich.picUrl;
+              smtc.updateEnrichedMeta({ album: enrichedAlbum, durationMs: enrichedDur, picUrl: enrichedPicUrl });
             }
+          }
+          let artworkData = '';
+          if (enrichedPicUrl && !lookupCtrl.signal.aborted) {
+            const artTimeout = AbortSignal.timeout(5000);
+            artworkData = await fetchArtworkDataUrl(enrichedPicUrl, AbortSignal.any([lookupCtrl.signal, artTimeout]));
           }
           if (lookupCtrl.signal.aborted || senderTrackSig !== sig) return;
           if (lrcText) {
             senderLrc = lrcText;
             senderLrcLines = parseLrcLines(lrcText);
           }
+          if (artworkData) {
+            senderArtwork = artworkData;
+          }
           const latestPos = smtc.lastTrack?.positionMs || current.positionMs || 0;
           const curLine = lrcLineAt(senderLrcLines, latestPos);
           senderLastLine = curLine;
+          log(`[smtc] source=${current.source || 'smtc'} title="${current.title}" artist="${current.artist || ''}" album="${enrichedAlbum || ''}" songId=${current.neteaseSongId || current.kuwoMusicId || '-'} lrcLines=${senderLrcLines.length} artwork=${artworkData ? artworkData.length + 'B' : 'none'}`);
           await senderRequest('media.setMetadata', {
             title: current.title,
             artist: current.artist || '',
@@ -674,7 +718,7 @@ else {
             durationMs: enrichedDur || 0,
             lyrics: senderLrc,
             lyricLine: curLine,
-            sourceName: target?.label ?? 'Windows 音频',
+            sourceName: target?.label ?? (current.source === 'cloudmusic' ? '网易云音乐' : 'Windows 音频'),
             broadcast: true,
           });
           sender = await senderRequest('state.get');
@@ -699,13 +743,15 @@ else {
       if (senderStage) {
         send('position', posMs);
       }
-    });
+    }, log);
     smtc.start();
     core.ready.then(async () => {
       await native('receiver.syncOffset', { value: settings.audio_sync_offset_ms });
       await senderRequest('discovery.start');
       await senderRequest('source.setMode', { mode: 2, param: 'process:0' });
       await senderRequest('media.setRemoteControlHandledByHost', { handled: true });
+      sender = await senderRequest('state.get');
+      smtc.refreshNow();
       if (settings.enabled) await startReceiver();
     }).catch((error) => { receiver.last_error = error.message; log(error.message); })
       .finally(snapshot);
@@ -729,8 +775,11 @@ else {
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
-    window.on('minimize', (event) => { if (settings.tray) { event.preventDefault(); window.hide(); } });
-    window.on('close', (event) => { if (!quitting && settings.tray) { event.preventDefault(); window.hide(); } });
+    window.on('close', (event) => {
+      if (quitting || !settings.tray) return;
+      event.preventDefault();
+      window.minimize();
+    });
     const icon = nativeImage.createFromPath(path.join(__dirname, 'soundflow.ico'));
     tray = new Tray(icon);
     tray.setToolTip('音流 · 全屋收发一体');

@@ -193,10 +193,9 @@ public final class OfflineRegression {
             @Override public void onPcmFrame(byte[] pcm, int frames, long position) {
                 if (pcm[0] == 0x77 && pcm[1] == 0x77) staleFrames.incrementAndGet();
             }
-            @Override public void onSpectrum(float[] bands) {}
         });
         await(constructing);
-        engine.revokeMediaProjection("revoked");
+        engine.setCaptureSource(null);
         engine.setCaptureSource((rate, size) -> current);
         constructed.countDown();
         await(stale.released);
@@ -213,7 +212,9 @@ public final class OfflineRegression {
         AtomicInteger creations = new AtomicInteger();
         engine.setCaptureSource((rate, size) -> creations.getAndIncrement() == 0 ? failed : recovered);
         await(failed.released);
+        check(engine.getCaptureError().contains("startRecording failed"), "capture start failure was hidden");
         await(recovered.reading);
+        check(engine.getCaptureError().isEmpty(), "capture error persisted after recovery");
         engine.stop();
         check(failed.releases.get() == 1 && failed.reads.get() == 0, "failed recorder leaked");
         check(recovered.releases.get() == 1 && recovered.stops.get() == 1, "stop did not release recorder once");
@@ -232,7 +233,6 @@ public final class OfflineRegression {
                 if (samples.size() == 2) clock.set(70_000);
                 frames.countDown();
             }
-            @Override public void onSpectrum(float[] bands) {}
         });
         await(frames);
         engine.stop();
@@ -248,7 +248,6 @@ public final class OfflineRegression {
         engine.setCaptureSource((rate, size) -> creations.getAndIncrement() == 0 ? first : second);
         engine.start(48000, 480, System.nanoTime() / 1000, new AudioCaptureEngine.Callbacks() {
             @Override public void onPcmFrame(byte[] pcm, int count, long position) {}
-            @Override public void onSpectrum(float[] bands) {}
         });
         await(first.reading);
         check(!engine.isMuteLocalApp(), "muteLocalApp should default to false");

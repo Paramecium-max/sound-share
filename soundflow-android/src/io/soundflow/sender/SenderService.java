@@ -21,6 +21,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.Log;
 
 import io.soundflow.receiver.MainActivity;
 import io.soundflow.receiver.R;
@@ -40,6 +41,7 @@ public final class SenderService extends Service {
     public static final String EXTRA_RESULT_DATA = "result_data";
 
     private static final int NOTICE_SENDER_ID = 2027;
+    private static final String TAG = "SoundFlowSenderService";
 
     private WifiManager.MulticastLock multicastLock;
     private WifiManager.WifiLock wifiLock;
@@ -54,39 +56,46 @@ public final class SenderService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        acquireLocks();
-        startMediaKeepAlive();
         MultiRoomManager.getInstance().attachContext(getApplicationContext());
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : ACTION_START;
+        if (intent == null) {
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
+        String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
             releaseProjection(false);
             stopMediaKeepAlive();
             MultiRoomManager.getInstance().stopNativeStreaming();
             releaseLocks();
-            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        startMediaKeepAlive();
+        boolean streaming = ACTION_START.equals(action)
+                || MultiRoomManager.getInstance().isMultiroomRunning();
+        if (streaming) {
+            acquireLocks();
+            startMediaKeepAlive();
+        }
 
         boolean attachProjection = ACTION_ATTACH_PROJECTION.equals(action);
-        int code = attachProjection && intent != null
+        int code = attachProjection
                 ? intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 : Activity.RESULT_CANCELED;
-        Intent projData = attachProjection && intent != null
+        Intent projData = attachProjection
                 ? intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 : null;
         boolean hasConsentToken = attachProjection && code == Activity.RESULT_OK && projData != null;
 
         boolean useProjectionType = hasConsentToken || activeProjection != null;
-        String text = useProjectionType
-                ? "全屋同步发送 · 系统音频内录投送中"
-                : "全屋同步音频发送运行中";
+        String text = streaming
+                ? "全屋同步音频发送运行中"
+                : "系统音频内录已授权，等待发送";
         promoteForeground(text, useProjectionType);
 
         if (attachProjection) {
@@ -105,38 +114,44 @@ public final class SenderService extends Service {
                                         releaseProjection(true);
                                         if (MultiRoomManager.getInstance().isMultiroomRunning()) {
                                             promoteForeground("全屋同步音频发送运行中", false);
+                                        } else {
+                                            stopSelf();
                                         }
                                     }
                                 }
                             };
                             mp.registerCallback(projectionCallback, new Handler(Looper.getMainLooper()));
                             MultiRoomManager.getInstance().onMediaProjectionGranted(mp);
+                            Log.i(TAG, "System playback capture authorization attached");
                         } else {
                             MultiRoomManager.getInstance().onMediaProjectionDenied();
                         }
                     } catch (Throwable t) {
-                        MultiRoomManager.getInstance().onMediaProjectionRevoked("系统拒绝启动音频内录：" + t.getMessage());
+                        releaseProjection(false);
+                        Log.w(TAG, "System playback capture authorization failed", t);
+                        MultiRoomManager.getInstance().onMediaProjectionDenied("系统拒绝启动音频内录：" + t.getMessage());
                     }
                 }
             } else {
                 MultiRoomManager.getInstance().onMediaProjectionDenied();
             }
         }
-        return START_STICKY;
+        if (attachProjection && activeProjection == null && !streaming) {
+            stopSelfResult(startId);
+        }
+        return START_NOT_STICKY;
     }
 
     private void promoteForeground(String text, boolean withProjection) {
         Notification notif = buildNotification(text);
         try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                int fgType = withProjection
-                        ? (ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-                startForeground(NOTICE_SENDER_ID, notif, fgType);
-            } else {
-                startForeground(NOTICE_SENDER_ID, notif);
-            }
+            int fgType = withProjection
+                    ? (ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                    : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+            if (android.os.Build.VERSION.SDK_INT >= 29) startForeground(NOTICE_SENDER_ID, notif, fgType);
+            else startForeground(NOTICE_SENDER_ID, notif);
         } catch (Throwable ex) {
+            Log.w(TAG, "Foreground service promotion failed", ex);
             try {
                 startForeground(NOTICE_SENDER_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } catch (Throwable ignored) {}
@@ -149,14 +164,16 @@ public final class SenderService extends Service {
         activeProjection = null;
         projectionCallback = null;
         if (mp != null) {
-            MultiRoomManager.getInstance().onProjectionReleased();
             if (cb != null) {
                 try { mp.unregisterCallback(cb); } catch (Throwable ignored) {}
             }
-            try { mp.stop(); } catch (Throwable ignored) {}
-        }
-        if (notifyRevoked) {
-            MultiRoomManager.getInstance().onMediaProjectionRevoked("系统已结束音频内录授权，已切回校准测试音");
+            if (notifyRevoked) {
+                Log.i(TAG, "System playback capture authorization revoked");
+            } else {
+                try { mp.stop(); } catch (Throwable ignored) {}
+            }
+            MultiRoomManager.getInstance().onProjectionReleased(mp,
+                    notifyRevoked ? "系统已结束音频内录授权，请点击「授权内录」后重新发送" : null);
         }
     }
 
@@ -183,7 +200,7 @@ public final class SenderService extends Service {
                 this, 11,
                 new Intent(this, SenderService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Builder nb = new Notification.Builder(this, SoundFlowApp.SENDER_CHANNEL_ID)
+        Notification.Builder nb = (android.os.Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, SoundFlowApp.SENDER_CHANNEL_ID) : new Notification.Builder(this))
                 .setContentTitle("音流 · 全屋多设备发送")
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_soundflow_notif)
@@ -226,7 +243,9 @@ public final class SenderService extends Service {
                 senderMediaSession = ms;
             } catch (Throwable ignored) {}
         }
-        if (!keepAliveAudioRunning) {
+        // Keep the compatibility track for Xiaomi-family background management during sending.
+        if (!keepAliveAudioRunning && ("xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
+                || "redmi".equalsIgnoreCase(Build.BRAND) || "poco".equalsIgnoreCase(Build.BRAND))) {
             keepAliveAudioRunning = true;
             Thread t = new Thread(() -> {
                 AudioTrack track = null;
@@ -238,7 +257,7 @@ public final class SenderService extends Service {
                     final int sr = 48000;
                     final int minBuf = AudioTrack.getMinBufferSize(
                             sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                    final int chunkBytes = Math.max(minBuf, sr * 4 / 5); // ~200ms chunk (5 wakes/sec, <0.1% CPU)
+                    final int chunkBytes = Math.max(minBuf, sr * 4 / 5); // ~200 ms per write
                     byte[] silence = new byte[chunkBytes];
                     track = new AudioTrack.Builder()
                             .setAudioAttributes(new AudioAttributes.Builder()
@@ -309,7 +328,8 @@ public final class SenderService extends Service {
                 }
                 if (!multicastLock.isHeld()) multicastLock.acquire();
                 if (wifiLock == null) {
-                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "SoundFlow:sender_lowlat");
+                    wifiLock = wm.createWifiLock(android.os.Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SoundFlow:sender_lowlat");
                     wifiLock.setReferenceCounted(false);
                 }
                 if (!wifiLock.isHeld()) wifiLock.acquire();

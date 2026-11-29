@@ -36,6 +36,13 @@ use symphonia::default::codecs::AacDecoder;
 pub type EventEmitter = Arc<dyn Fn(Value) + Send + Sync + 'static>;
 
 static AUDIO_SYNC_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "android")]
+static LEGACY_AUDIO_LATENCY_MS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "android")]
+pub fn set_legacy_audio_output_latency_ms(millis: i32) {
+    LEGACY_AUDIO_LATENCY_MS.store(millis.clamp(0, 240) as u32, Ordering::Relaxed);
+}
 const MAX_AUDIO_SYNC_OFFSET_MS: i32 = 400;
 
 pub fn set_audio_sync_offset_ms(offset_ms: i32) {
@@ -366,6 +373,28 @@ struct MiPlayLatencyTelemetry {
     rtp: Mutex<RtpTelemetryState>,
     buffered_frames: AtomicU64,
     output_latency_micros: AtomicU64,
+    #[cfg(not(target_os = "android"))]
+    desktop: DesktopPlayoutTelemetry,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct DesktopPlayoutTelemetry {
+    lock_miss_callbacks: AtomicU64,
+    underrun_frames: AtomicU64,
+    scheduled_silence_frames: AtomicU64,
+    buffer_wait_frames: AtomicU64,
+    late_dropped_frames: AtomicU64,
+    pts_resets: AtomicU64,
+    mode: AtomicU32,
+}
+
+#[cfg(not(target_os = "android"))]
+#[repr(u32)]
+enum DesktopPlayoutMode {
+    BufferWindow = 1,
+    SenderClock,
+    Paused,
 }
 
 struct RtpTelemetryState {
@@ -400,6 +429,8 @@ impl MiPlayLatencyTelemetry {
             }),
             buffered_frames: AtomicU64::new(0),
             output_latency_micros: AtomicU64::new(0),
+            #[cfg(not(target_os = "android"))]
+            desktop: DesktopPlayoutTelemetry::default(),
         }
     }
 
@@ -489,6 +520,32 @@ impl MiPlayLatencyTelemetry {
             bitrate_bps: state.bitrate_bps,
             rtp_packet_number,
             arrival_residual_millis: rtp_arrival_residual_millis(&state.regression_samples).unwrap_or(0.0),
+        })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn desktop_playout_report(&self, media_generation: u64, snapshot: MiPlayLatencySnapshot) -> Value {
+        let mode = match self.desktop.mode.load(Ordering::Relaxed) {
+            value if value == DesktopPlayoutMode::BufferWindow as u32 => "buffer_window",
+            value if value == DesktopPlayoutMode::SenderClock as u32 => "sender_clock",
+            value if value == DesktopPlayoutMode::Paused as u32 => "paused",
+            _ => "starting",
+        };
+        json!({
+            "event": "audio_playout_diagnostics",
+            "protocol": "xiaomi_miplay",
+            "media_generation": media_generation,
+            "synchronization_mode": mode,
+            "buffered_frames": self.buffered_frames.load(Ordering::Relaxed),
+            "latency_ms": snapshot.latency_millis,
+            "output_latency_ms": self.output_latency_micros.load(Ordering::Relaxed) as f64 / 1_000.0,
+            "arrival_residual_ms": snapshot.arrival_residual_millis,
+            "lock_miss_callbacks": self.desktop.lock_miss_callbacks.swap(0, Ordering::Relaxed),
+            "underrun_frames": self.desktop.underrun_frames.swap(0, Ordering::Relaxed),
+            "scheduled_silence_frames": self.desktop.scheduled_silence_frames.swap(0, Ordering::Relaxed),
+            "buffer_wait_frames": self.desktop.buffer_wait_frames.swap(0, Ordering::Relaxed),
+            "late_dropped_frames": self.desktop.late_dropped_frames.swap(0, Ordering::Relaxed),
+            "pts_resets": self.desktop.pts_resets.swap(0, Ordering::Relaxed),
         })
     }
 }
@@ -1132,6 +1189,8 @@ fn run_rtsp_receiver(
     let latency_telemetry = Arc::new(MiPlayLatencyTelemetry::new());
     let mut latency_cseq = 1_000_u32;
     let mut next_latency_report = Instant::now() + MIPLAY_LATENCY_REPORT_INTERVAL;
+    #[cfg(not(target_os = "android"))]
+    let mut next_desktop_report = Instant::now() + StdDuration::from_secs(3);
     let mut latency_reporting_started = false;
     let timer_sync_running = Arc::new(AtomicBool::new(true));
     let _timer_sync_guard = SessionRunFlag(Arc::clone(&timer_sync_running));
@@ -1147,6 +1206,11 @@ fn run_rtsp_receiver(
             if let Some(snapshot) = latency_telemetry.snapshot() {
                 send_video_latency_request(&mut control, latency_cseq, snapshot)?;
                 latency_cseq = latency_cseq.wrapping_add(1);
+                #[cfg(not(target_os = "android"))]
+                if now >= next_desktop_report {
+                    events(latency_telemetry.desktop_playout_report(media_generation, snapshot));
+                    next_desktop_report = now + StdDuration::from_secs(3);
+                }
                 if !latency_reporting_started {
                     latency_reporting_started = true;
                     events(json!({
@@ -1891,16 +1955,18 @@ impl PcmQueue {
         self.push_timed(input, None);
     }
 
-    fn push_timed(&mut self, input: &[f32], pts_micros: Option<f64>) {
+    fn push_timed(&mut self, input: &[f32], pts_micros: Option<f64>) -> bool {
         let input_frames = input.len() / MIPLAY_SOURCE_CHANNELS;
         if input_frames == 0 {
-            return;
+            return false;
         }
+        let mut pts_reset = false;
         if let (Some(front), Some(pts)) = (self.front_pts_micros, pts_micros) {
             let expected = front
                 + self.buffered_frames() as f64 * 1_000_000.0 / MIPLAY_SOURCE_SAMPLE_RATE as f64;
             if (pts - expected).abs() > MIPLAY_PTS_DISCONTINUITY_MICROS {
                 self.clear();
+                pts_reset = true;
             }
         }
         if self.samples.is_empty() {
@@ -1925,6 +1991,7 @@ impl PcmQueue {
             self.advance_pts(dropped_samples / MIPLAY_SOURCE_CHANNELS);
         }
         self.samples.extend(input.iter().copied());
+        pts_reset
     }
 
     fn buffered_frames(&self) -> usize {
@@ -1981,11 +2048,11 @@ impl PcmQueue {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn render_stereo(&mut self, playback_rate: f64) -> (f32, f32) {
+    fn render_stereo(&mut self, playback_rate: f64) -> Option<(f32, f32)> {
         if self.samples.len() < MIPLAY_SOURCE_CHANNELS * 2 {
             self.synchronized = false;
             self.read_phase = 0.0;
-            return (0.0, 0.0);
+            return None;
         }
 
         let left = self.samples[0];
@@ -2009,7 +2076,7 @@ impl PcmQueue {
             self.advance_pts(consumed_frames);
             self.read_phase -= consumed_frames as f64;
         }
-        rendered
+        Some(rendered)
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -2379,6 +2446,33 @@ fn android_clock_rate_adjustment(rate_ppb: i64, phase_error_micros: f64) -> f64 
     (frequency - phase_error_micros / 12_000_000.0).clamp(-0.0015, 0.0015)
 }
 
+#[cfg(any(target_os = "android", test))]
+fn android_running_alignment(
+    queue: &mut impl PlayoutQueue,
+    error_micros: f64,
+    callback_reserve: usize,
+    callback_frames: usize,
+    output_sample_rate: u32,
+    allow_discontinuities: bool,
+) -> (f64, usize, usize) {
+    if !allow_discontinuities {
+        return (error_micros, 0, 0);
+    }
+    let extra_frames = queue.buffered_frames().saturating_sub(callback_reserve);
+    if should_hard_drop_late_frames(true, error_micros, true) && extra_frames != 0 {
+        let rate = MIPLAY_SOURCE_SAMPLE_RATE as f64;
+        let late_frames = (-error_micros * rate / 1_000_000.0).floor() as usize;
+        let dropped = queue.drop_frames(late_frames.min(extra_frames));
+        return (error_micros + dropped as f64 * 1_000_000.0 / rate, dropped, 0);
+    }
+    if error_micros > MIPLAY_RUNNING_LATE_DROP_MICROS {
+        let rate = f64::from(output_sample_rate);
+        let pad = ((error_micros * rate / 1_000_000.0).ceil() as usize).min(callback_frames);
+        return (error_micros - pad as f64 * 1_000_000.0 / rate, 0, pad);
+    }
+    (error_micros, 0, 0)
+}
+
 fn normalized_output_latency_millis(
     observed_latency_millis: Option<f64>,
     output_sample_rate: u32,
@@ -2705,7 +2799,9 @@ impl AacPlayer {
         }
         #[cfg(not(target_os = "android"))]
         if let Ok(mut queue) = self.queue.lock() {
-            queue.push_timed(&self.decoded_samples, media_pts_micros);
+            if queue.push_timed(&self.decoded_samples, media_pts_micros) {
+                self.latency_telemetry.desktop.pts_resets.fetch_add(1, Ordering::Relaxed);
+            }
             let buffered_frames = queue.buffered_frames();
             self.latency_telemetry.update_buffered_frames(buffered_frames);
         }
@@ -3000,10 +3096,27 @@ struct CallbackDiagnostics {
     offset: AtomicU64,
     recovered: AtomicU64,
     signal: AtomicU64,
+    late_dropped_frames: AtomicU64,
+    scheduled_silence_frames: AtomicU64,
+    queue_trim_frames: AtomicU64,
+    pts_resets: AtomicU64,
+    rendered_frames: AtomicU64,
 }
 
 #[cfg(target_os = "android")]
 impl CallbackDiagnostics {
+    fn report_continuity(&self, events: &EventEmitter) {
+        events(json!({
+            "event": "audio_output_continuity",
+            "protocol": "xiaomi_miplay",
+            "late_dropped_frames": self.late_dropped_frames.swap(0, Ordering::Relaxed),
+            "scheduled_silence_frames": self.scheduled_silence_frames.swap(0, Ordering::Relaxed),
+            "queue_trim_frames": self.queue_trim_frames.swap(0, Ordering::Relaxed),
+            "pts_resets": self.pts_resets.swap(0, Ordering::Relaxed),
+            "rendered_frames": self.rendered_frames.swap(0, Ordering::Relaxed),
+        }));
+    }
+
     fn flush(&self, events: &EventEmitter) {
         let frames = self.frames.swap(0, Ordering::AcqRel);
         if frames != 0 {
@@ -3051,6 +3164,7 @@ struct AndroidMiPlayAudioCallback {
     signal_started: bool,
     synchronization_started: bool,
     measured_latency_us: Arc<AtomicU64>,
+    legacy_latency_ms: u32,
     first_buffered_at: Option<Instant>,
     playout: AndroidPlayout,
     route_reopened: bool,
@@ -3080,8 +3194,11 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         let route_playback_rate = f64::from(MIPLAY_SAMPLE_RATE_HZ) / f64::from(output_sample_rate);
         let measured_latency_us = self.measured_latency_us.load(Ordering::Relaxed);
         let latency_measured = measured_latency_us != ANDROID_UNKNOWN_LATENCY_US;
+        let legacy_output = self.legacy_latency_ms != 0;
         let endpoint_latency_millis = if latency_measured {
             measured_latency_us as f64 / 1_000.0
+        } else if legacy_output {
+            f64::from(self.legacy_latency_ms)
         } else {
             normalized_output_latency_millis(None, output_sample_rate, callback_frames)
         };
@@ -3106,6 +3223,7 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         }
         let queue = &mut self.queue;
         if queue.refresh() {
+            self.diagnostics.pts_resets.fetch_add(1, Ordering::Relaxed);
             self.next_onset_ms = None;
             self.playout = AndroidPlayout::Priming;
             self.clock_phase_error = None;
@@ -3116,7 +3234,7 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         if queue.buffered_frames() >= 2 {
             self.first_buffered_at.get_or_insert_with(Instant::now);
         }
-        let waiting_for_latency = !self.route_reopened && !latency_measured
+        let waiting_for_latency = !self.route_reopened && !latency_measured && !legacy_output
             && self.first_buffered_at.is_some_and(|first| first.elapsed() < ANDROID_LATENCY_STARTUP_WAIT);
         if waiting_for_latency {
             output.fill((0.0, 0.0));
@@ -3130,7 +3248,9 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
             + MIPLAY_ANDROID_PLAYOUT_RESERVE_FRAMES + 4;
         let reopened = self.route_reopened && queue.buffered_frames() >= callback_reserve;
         self.route_reopened &= !reopened;
-        if queue.trim_backlog(synchronized_frames.max(callback_reserve), reopened) != 0 {
+        let trimmed = queue.trim_backlog(synchronized_frames.max(callback_reserve), reopened);
+        if trimmed != 0 {
+            self.diagnostics.queue_trim_frames.fetch_add(trimmed as u64, Ordering::Relaxed);
             self.next_onset_ms = None;
             if matches!(self.playout, AndroidPlayout::Playing { sender_clock: true }) {
                 self.playout = AndroidPlayout::Priming;
@@ -3219,24 +3339,23 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         let mut active_schedule_error = alignment_error_micros.or(schedule_error_micros);
         if self.playout == (AndroidPlayout::Playing { sender_clock: true })
             && previous_playout == (AndroidPlayout::Playing { sender_clock: true })
-            && let Some(mut err) = active_schedule_error
+            && let Some(err) = active_schedule_error
         {
-            if should_hard_drop_late_frames(true, err, true) && queue.buffered_frames() > callback_reserve {
-                let late_frames = ((-err) * MIPLAY_SOURCE_SAMPLE_RATE as f64 / 1_000_000.0).floor() as usize;
-                let max_drop = queue.buffered_frames().saturating_sub(callback_reserve);
-                let dropped = queue.drop_frames(late_frames.min(max_drop));
-                if dropped != 0 {
-                    self.next_onset_ms = None;
-                    self.clock_phase_error = None;
-                }
-                err += dropped as f64 * 1_000_000.0 / MIPLAY_SOURCE_SAMPLE_RATE as f64;
-            } else if err > MIPLAY_RUNNING_LATE_DROP_MICROS && leading_silence_frames == 0 {
-                let pad = ((err * f64::from(output_sample_rate) / 1_000_000.0).ceil() as usize)
-                    .min(callback_frames);
-                leading_silence_frames = pad;
-                err -= pad as f64 * 1_000_000.0 / f64::from(output_sample_rate);
+            // OpenSL ES on Android 6 lacks reliable output timestamps. Align once on
+            // startup or a discontinuity and use the continuous rate adjustment in between.
+            let (adjusted_error, dropped, pad) = android_running_alignment(
+                queue, err, callback_reserve, callback_frames, output_sample_rate, !legacy_output,
+            );
+            if dropped != 0 {
+                self.diagnostics.late_dropped_frames.fetch_add(dropped as u64, Ordering::Relaxed);
+                self.next_onset_ms = None;
+                self.clock_phase_error = None;
             }
-            active_schedule_error = Some(err);
+            if pad != 0 {
+                self.diagnostics.scheduled_silence_frames.fetch_add(pad as u64, Ordering::Relaxed);
+                leading_silence_frames = pad;
+            }
+            active_schedule_error = Some(adjusted_error);
         }
         output[..leading_silence_frames].fill((0.0, 0.0));
         if dropped_frames != 0 {
@@ -3262,6 +3381,9 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         };
         let callback_peak =
             queue.render_stereo_block(&mut output[leading_silence_frames..], playback_rate);
+        self.diagnostics.rendered_frames.fetch_add(
+            (callback_frames - leading_silence_frames) as u64, Ordering::Relaxed,
+        );
         let buffered_frames = queue.buffered_frames();
         self.latency_telemetry.update_buffered_frames(buffered_frames);
         if previous_playout == AndroidPlayout::Rebuffering
@@ -3285,7 +3407,7 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
                 let fallback = if buffered == 0 { f64::from(ANDROID_OUTPUT_BUFFER_MS) }
                     else { f64::from(buffered) * frame_ms };
                 crate::onset::now_ms()
-                    + if latency_measured { endpoint_latency_millis } else { fallback.max(endpoint_latency_millis) }
+                    + if latency_measured || legacy_output { endpoint_latency_millis } else { fallback.max(endpoint_latency_millis) }
                     + leading_silence_frames as f64 * frame_ms
             };
             let duration_ms = active_slice.len() as f64 * frame_ms;
@@ -3473,6 +3595,7 @@ fn open_android_miplay_stream(
         signal_started: false,
         synchronization_started: false,
         measured_latency_us,
+        legacy_latency_ms: LEGACY_AUDIO_LATENCY_MS.load(Ordering::Relaxed),
         first_buffered_at: None,
         playout: AndroidPlayout::Priming,
         route_reopened: reopened,
@@ -3548,6 +3671,7 @@ fn manage_android_miplay_output(
     let mut latency = AndroidOutputLatency::default();
     let mut xruns = initial_xruns;
     let mut next_xrun_sample = Instant::now();
+    let mut next_continuity_report = Instant::now() + StdDuration::from_secs(3);
     loop {
         let command = match receiver.recv_timeout(ANDROID_LATENCY_POLL_INTERVAL) {
             Ok(command) => command,
@@ -3556,6 +3680,10 @@ fn manage_android_miplay_output(
                 // thread, including when the system requests very short blocks.
                 if let Some(active) = stream.as_mut() {
                     diagnostics.flush(&events);
+                    if Instant::now() >= next_continuity_report {
+                        next_continuity_report = Instant::now() + StdDuration::from_secs(3);
+                        diagnostics.report_continuity(&events);
+                    }
                     if Instant::now() >= next_xrun_sample {
                         next_xrun_sample = Instant::now() + StdDuration::from_secs(1);
                         if let Ok(count) = active.get_xrun_count()
@@ -3710,6 +3838,7 @@ where
             }
             if paused.load(Ordering::Acquire) {
                 timed_playback_started = false;
+                latency_telemetry.desktop.mode.store(DesktopPlayoutMode::Paused as u32, Ordering::Relaxed);
                 reset_live_output_peak();
                 if let Ok(mut queue) = queue.try_lock() {
                     queue.clear();
@@ -3721,6 +3850,7 @@ where
                 return;
             }
             let Ok(mut queue) = queue.try_lock() else {
+                latency_telemetry.desktop.lock_miss_callbacks.fetch_add(1, Ordering::Relaxed);
                 for sample in output {
                     *sample = T::from_sample(0.0);
                 }
@@ -3747,12 +3877,14 @@ where
                     endpoint_latency_millis,
                 ) {
                 synchronization_mode = "sender_clock";
+                latency_telemetry.desktop.mode.store(DesktopPlayoutMode::SenderClock as u32, Ordering::Relaxed);
                 schedule_error = offset_schedule_error_micros(schedule_error, offset_ms);
                 if should_hard_drop_late_frames(timed_playback_started, schedule_error, true) {
                     let late_frames = ((-schedule_error) * MIPLAY_SOURCE_SAMPLE_RATE as f64
                         / 1_000_000.0)
                         .floor() as usize;
                     let dropped = queue.drop_frames(late_frames);
+                    latency_telemetry.desktop.late_dropped_frames.fetch_add(dropped as u64, Ordering::Relaxed);
                     schedule_error +=
                         dropped as f64 * 1_000_000.0 / MIPLAY_SOURCE_SAMPLE_RATE as f64;
                 }
@@ -3760,6 +3892,9 @@ where
                     leading_silence_frames = (schedule_error * f64::from(output_sample_rate)
                         / 1_000_000.0)
                         .ceil() as usize;
+                    latency_telemetry.desktop.scheduled_silence_frames.fetch_add(
+                        leading_silence_frames.min(callback_frames) as u64, Ordering::Relaxed,
+                    );
                     if leading_silence_frames >= callback_frames {
                         for sample in output {
                             *sample = T::from_sample(0.0);
@@ -3771,7 +3906,9 @@ where
                 queue.scheduled_playback_rate(schedule_error, nominal_playback_rate)
             } else {
                 timed_playback_started = false;
+                latency_telemetry.desktop.mode.store(DesktopPlayoutMode::BufferWindow as u32, Ordering::Relaxed);
                 if !queue.ready_to_play(synchronized_frames) {
+                    latency_telemetry.desktop.buffer_wait_frames.fetch_add(callback_frames as u64, Ordering::Relaxed);
                     for sample in output {
                         *sample = T::from_sample(0.0);
                     }
@@ -3799,6 +3936,7 @@ where
             let onset_start = crate::onset::now_ms() + endpoint_latency_millis;
             let mut buffered = 0;
             let mut chunk_start = leading_silence_frames;
+            let mut underrun_frames = 0_u64;
             for (frame_index, frame) in output.chunks_mut(channels.max(1)).enumerate() {
                 if frame_index < leading_silence_frames {
                     for sample in frame {
@@ -3806,7 +3944,10 @@ where
                     }
                     continue;
                 }
-                let (left, right) = queue.render_stereo(playback_rate);
+                let (left, right) = queue.render_stereo(playback_rate).unwrap_or_else(|| {
+                    underrun_frames += 1;
+                    (0.0, 0.0)
+                });
                 let left = left * gain;
                 let right = right * gain;
                 callback_peak = callback_peak.max(left.abs()).max(right.abs());
@@ -3829,6 +3970,9 @@ where
                     };
                     *sample = T::from_sample(value);
                 }
+            }
+            if underrun_frames != 0 {
+                latency_telemetry.desktop.underrun_frames.fetch_add(underrun_frames, Ordering::Relaxed);
             }
             if capture && buffered != 0 {
                 let start = onset_start + chunk_start as f64 * 1000.0 / f64::from(output_sample_rate);
@@ -4291,6 +4435,49 @@ mod tests {
         assert!(request.ends_with("Content-Length:0\r\n\r\n"));
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_playout_reports_interval_counters_and_current_queue_depth() {
+        use super::DesktopPlayoutMode;
+        use std::sync::atomic::Ordering;
+
+        let telemetry = MiPlayLatencyTelemetry::new();
+        telemetry.observe_rtp(1, 1920, 188, std::time::Instant::now());
+        telemetry.update_buffered_frames(4_800);
+        telemetry.update_output_latency(15.5);
+        telemetry.desktop.mode.store(DesktopPlayoutMode::SenderClock as u32, Ordering::Relaxed);
+        telemetry.desktop.lock_miss_callbacks.fetch_add(1, Ordering::Relaxed);
+        telemetry.desktop.underrun_frames.fetch_add(120, Ordering::Relaxed);
+        telemetry.desktop.scheduled_silence_frames.fetch_add(8, Ordering::Relaxed);
+        telemetry.desktop.buffer_wait_frames.fetch_add(24, Ordering::Relaxed);
+        telemetry.desktop.late_dropped_frames.fetch_add(64, Ordering::Relaxed);
+
+        let mut queue = PcmQueue::new();
+        assert!(queue.render_stereo(1.0).is_none());
+        assert!(!queue.push_timed(&[0.0; 8], Some(0.0)));
+        assert!(queue.render_stereo(1.0).is_some());
+        assert!(!queue.push_timed(&[0.0; 8], Some(4.0 * 1_000_000.0 / 48_000.0)));
+        assert!(queue.push_timed(&[0.0; 8], Some(900_000.0)));
+        telemetry.desktop.pts_resets.fetch_add(1, Ordering::Relaxed);
+
+        let snapshot = telemetry.snapshot().unwrap();
+        let event = telemetry.desktop_playout_report(42, snapshot);
+        assert_eq!(event["event"], "audio_playout_diagnostics");
+        assert_eq!(event["media_generation"], 42);
+        assert_eq!(event["synchronization_mode"], "sender_clock");
+        assert_eq!(event["buffered_frames"], 4_800);
+        assert_eq!(event["latency_ms"], 116);
+        assert_eq!(event["output_latency_ms"], 15.5);
+        for (name, expected) in [
+            ("lock_miss_callbacks", 1), ("underrun_frames", 120),
+            ("scheduled_silence_frames", 8), ("buffer_wait_frames", 24),
+            ("late_dropped_frames", 64), ("pts_resets", 1),
+        ] {
+            assert_eq!(event[name], expected);
+            assert_eq!(telemetry.desktop_playout_report(42, snapshot)[name], 0);
+        }
+    }
+
     #[test]
     fn parses_sender_timer_server_address() {
         let encoded_host = u32::from_be_bytes([192, 168, 31, 207]);
@@ -4477,6 +4664,26 @@ mod tests {
         assert!(should_hard_drop_late_frames(false, -3_000.0, false));
         assert!(!should_hard_drop_late_frames(true, -500_000.0, false));
         assert!(should_hard_drop_late_frames(true, -26_000.0, true));
+    }
+
+    #[test]
+    fn legacy_android_keeps_pcm_continuous_despite_running_clock_error() {
+        let mut queue = PcmQueue::new();
+        queue.push(&[0.5; 9_600]);
+        for error in [-80_000.0, 55_000.0] {
+            let original = queue.buffered_frames();
+            assert_eq!(
+                super::android_running_alignment(&mut queue, error, 1_536, 384, 48_000, false),
+                (error, 0, 0),
+            );
+            assert_eq!(queue.buffered_frames(), original);
+        }
+        let (_, dropped, _) =
+            super::android_running_alignment(&mut queue, -80_000.0, 1_536, 384, 48_000, true);
+        assert!(dropped > 0);
+        let (_, _, padded) =
+            super::android_running_alignment(&mut queue, 55_000.0, 1_536, 384, 48_000, true);
+        assert_eq!(padded, 384);
     }
 
     #[test]

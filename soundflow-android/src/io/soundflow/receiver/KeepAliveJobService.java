@@ -48,7 +48,9 @@ public final class KeepAliveJobService extends JobService {
         SharedPreferences prefs = getSharedPreferences(ReceiverService.PREF, MODE_PRIVATE);
         if (prefs.getBoolean("enabled", false) && !isServiceAlive(this)) {
             try {
-                startForegroundService(new Intent(this, ReceiverService.class).setAction(ReceiverService.ACTION_START));
+                Intent restart = new Intent(this, ReceiverService.class).setAction(ReceiverService.ACTION_START);
+                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(restart);
+                else startService(restart);
             } catch (Throwable ignored) {}
         }
         return false;

@@ -14,11 +14,12 @@ final class MiPlayTrack {
 
     MiPlayTrack(JSONObject event, MiPlayTrack previous) {
         String trackId = text(event, "track_id");
-        id = trackId.startsWith("metadata:") ? "" : trackId;
+        String incomingId = trackId.startsWith("metadata:") ? "" : trackId;
         String incomingTitle = text(event, "title");
         String incomingArtist = text(event, "artist");
         String incomingAlbum = text(event, "album");
-        boolean same = previous != null && sameIdentity(id, incomingTitle, incomingArtist, incomingAlbum, previous);
+        boolean same = previous != null && sameIdentity(incomingId, incomingTitle, incomingArtist, incomingAlbum, previous);
+        id = keepWhenMissing(incomingId, same ? previous.id : "");
         title = keepWhenMissing(incomingTitle, same ? previous.title : "");
         artist = keepWhenMissing(incomingArtist, same ? previous.artist : "");
         album = keepWhenMissing(incomingAlbum, same ? previous.album : "");
@@ -41,8 +42,15 @@ final class MiPlayTrack {
 
     private static boolean sameIdentity(String id, String title, String artist, String album, MiPlayTrack previous) {
         if (!id.isEmpty() && !previous.id.isEmpty()) return id.equals(previous.id);
-        if (!artist.equals(previous.artist) || !album.equals(previous.album)) return false;
-        return title.equals(previous.title) || (!album.isEmpty() && artist.startsWith(album + "-"));
+        if (!album.isEmpty() && !previous.album.isEmpty() && !album.equals(previous.album)) return false;
+        if (!title.isEmpty() && title.equals(previous.title)
+                && (artist.isEmpty() || previous.artist.isEmpty() || artist.equals(previous.artist))) return true;
+        // Legacy live lyrics replace the title and sometimes omit the album.
+        String anchor = keepWhenMissing(previous.album, previous.title);
+        String prefix = anchor + "-";
+        return !anchor.isEmpty() && artist.startsWith(prefix)
+                && (artist.equals(previous.artist) || (anchor.equals(previous.title)
+                && artist.substring(prefix.length()).trim().equals(previous.artist)));
     }
 
     boolean matchesDlna(String dlnaTitle, String dlnaArtist) {

@@ -18,6 +18,8 @@ public final class NativeBridge {
 
     public static native void setAudioSyncOffset(int millis);
 
+    public static native void setLegacyAudioOutputLatency(int millis);
+
     public static native float audioLevel();
 
     public static native int audioSpectrum();

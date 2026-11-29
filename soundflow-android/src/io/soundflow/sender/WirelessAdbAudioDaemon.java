@@ -22,11 +22,29 @@ import java.nio.charset.StandardCharsets;
 public final class WirelessAdbAudioDaemon {
     private static final String TAG = "SoundFlowAdbAudio";
     private static final Object LOCK = new Object();
-    private static volatile boolean active = false;
-    private static PrivilegedAudioPolicyHelper.ActivePolicySession activeSession;
+    private static volatile CaptureSession activeSession;
     private static Context cachedShellContext;
 
     private WirelessAdbAudioDaemon() {}
+
+    private static final class CaptureSession {
+        final String id;
+        final AudioRecord recorder;
+        final Runnable release;
+        private boolean closed;
+
+        CaptureSession(String id, AudioRecord recorder, Runnable release) {
+            this.id = id;
+            this.recorder = recorder;
+            this.release = release;
+        }
+
+        synchronized void close() {
+            if (closed) return;
+            closed = true;
+            release.run();
+        }
+    }
 
     public static void main(String[] args) {
         if (args == null || args.length < 2) {
@@ -158,11 +176,15 @@ public final class WirelessAdbAudioDaemon {
     }
 
     private static void stopCurrentSession() {
+        stopCurrentSession(null);
+    }
+
+    private static void stopCurrentSession(String captureId) {
         synchronized (LOCK) {
-            active = false;
-            PrivilegedAudioPolicyHelper.ActivePolicySession sess = activeSession;
+            CaptureSession sess = activeSession;
+            if (sess == null || (captureId != null && !captureId.equals(sess.id))) return;
             activeSession = null;
-            if (sess != null) sess.close();
+            sess.close();
         }
     }
 
@@ -185,6 +207,14 @@ public final class WirelessAdbAudioDaemon {
                 out.flush();
                 return;
             }
+            if ("STATUS".equals(cmd)) {
+                Context shell = resolveShellContext();
+                String status = PrivilegedAudioPolicyHelper.hasDirectPrivilegedRouting(shell)
+                        ? "OK\n" : "ERR audio_routing_permission\n";
+                out.write(status.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return;
+            }
             if ("ACTIVE".equals(cmd)) {
                 String uids = queryActivePlaybackUidsCsv();
                 out.write(("OK " + uids + "\n").getBytes(StandardCharsets.UTF_8));
@@ -192,7 +222,7 @@ public final class WirelessAdbAudioDaemon {
                 return;
             }
             if ("STOP".equals(cmd)) {
-                stopCurrentSession();
+                stopCurrentSession(parts.length >= 3 ? parts[2] : null);
                 out.write("OK\n".getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 return;
@@ -210,7 +240,14 @@ public final class WirelessAdbAudioDaemon {
                 int selfUid = Integer.parseInt(parts[4]);
                 int targetUid = Integer.parseInt(parts[5]);
                 boolean muteLocal = Integer.parseInt(parts[6]) != 0;
-                streamAudio(out, sampleRate, frameSamples, selfUid, targetUid, muteLocal);
+                if ((sampleRate != 48000 && sampleRate != 44100) || frameSamples < 1 || frameSamples > 8192
+                        || (muteLocal && (targetUid <= 0 || targetUid == selfUid))) {
+                    out.write("ERR invalid_capture_scope\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+                String captureId = parts.length >= 8 ? parts[7] : "";
+                streamAudio(out, captureId, sampleRate, frameSamples, selfUid, targetUid, muteLocal);
                 return;
             }
             out.write("ERR unknown_command\n".getBytes(StandardCharsets.UTF_8));
@@ -220,32 +257,38 @@ public final class WirelessAdbAudioDaemon {
 
     private static void streamAudio(
             OutputStream out,
+            String captureId,
             int sampleRate,
             int frameSamples,
             int selfUid,
             int targetUid,
             boolean muteLocal) {
-        PrivilegedAudioPolicyHelper.ActivePolicySession sess = null;
+        CaptureSession sess = null;
+        boolean streaming = false;
         try {
             synchronized (LOCK) {
                 stopCurrentSession();
                 Context shellCtx = resolveShellContext();
-                sess = PrivilegedAudioPolicyHelper.openLoopbackSession(
+                PrivilegedAudioPolicyHelper.ActivePolicySession policy = PrivilegedAudioPolicyHelper.openLoopbackSession(
                         shellCtx, sampleRate, selfUid, targetUid, muteLocal);
-                sess.audioRecord.startRecording();
+                sess = new CaptureSession(captureId, policy.audioRecord, policy::close);
+                sess.recorder.startRecording();
+                if (sess.recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("系统拒绝启动播放音频捕获");
+                }
                 activeSession = sess;
-                active = true;
             }
             out.write("OK\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
+            streaming = true;
 
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
             } catch (Throwable ignored) {}
             final int frameBytes = Math.max(1920, Math.min(32768, frameSamples * 4));
             byte[] buf = new byte[frameBytes];
-            while (active) {
-                int n = sess.audioRecord.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
+            while (activeSession == sess) {
+                int n = sess.recorder.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
                 if (n <= 0) break;
                 out.write(buf, 0, n);
             }
@@ -254,23 +297,23 @@ public final class WirelessAdbAudioDaemon {
             while (root instanceof java.lang.reflect.InvocationTargetException && root.getCause() != null) {
                 root = root.getCause();
             }
-            root.printStackTrace(System.err);
-            if (sess == null) {
+            if (!streaming) {
+                android.util.Log.w(TAG, "Could not start playback capture", root);
                 try {
                     String msg = root.getClass().getSimpleName()
                             + (root.getMessage() != null ? (": " + root.getMessage().replace('\n', ' ')) : "");
-                    out.write(("ERR " + msg + "\n").getBytes(StandardCharsets.UTF_8));
+                    String reply = root instanceof SecurityException ? "ERR audio_routing_permission" : "ERR " + msg;
+                    out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
                     out.flush();
                 } catch (Throwable ignored) {}
             }
         } finally {
             synchronized (LOCK) {
                 if (sess != null && activeSession == sess) {
-                    active = false;
                     activeSession = null;
                 }
+                if (sess != null) sess.close();
             }
-            if (sess != null) sess.close();
         }
     }
 }

@@ -5,6 +5,7 @@ use jni::{
     sys::{jint, jlong, jstring},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -60,9 +61,8 @@ impl SenderContext {
         )
     }
 
-    fn push_pcm_bytes(&self, pcm_le: &[u8], frames: usize) {
-        let needed_bytes = frames.saturating_mul(4);
-        if frames == 0 || pcm_le.len() < needed_bytes {
+    fn push_pcm(&self, pcm: &[i16], frames: usize) {
+        if frames == 0 || pcm.len() < frames.saturating_mul(2) {
             return;
         }
         let Ok(ptr_guard) = self.lifecycle.read() else {
@@ -71,14 +71,8 @@ impl SenderContext {
         let Some(addr) = *ptr_guard else {
             return;
         };
-        // Copy into properly aligned i16 stack/heap buffer to guarantee strict alignment on ARM64.
-        let sample_count = frames * 2;
-        let mut aligned = Vec::with_capacity(sample_count);
-        for chunk in pcm_le[..needed_bytes].chunks_exact(2) {
-            aligned.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-        }
         unsafe {
-            soundflow_sender_push_pcm(addr as *mut c_void, aligned.as_ptr(), frames);
+            soundflow_sender_push_pcm(addr as *mut c_void, pcm.as_ptr(), frames);
         }
     }
 
@@ -101,6 +95,10 @@ impl Drop for SenderContext {
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static REGISTRY: LazyLock<Mutex<HashMap<jlong, Arc<SenderContext>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+thread_local! {
+    static PCM_SCRATCH: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
+}
 
 fn lookup_sender(id: jlong) -> Option<Arc<SenderContext>> {
     if id <= 0 {
@@ -191,12 +189,22 @@ pub extern "system" fn Java_io_soundflow_sender_NativeSender_nativePushPcm(
         if len < needed {
             return;
         }
-        let mut bytes = vec![0i8; needed];
-        if env.get_byte_array_region(&pcm, 0, &mut bytes).is_ok() {
-            let u8_slice =
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u8, bytes.len()) };
-            ctx.push_pcm_bytes(u8_slice, max_frames);
-        }
+        PCM_SCRATCH.with(|scratch| {
+            let mut samples = scratch.borrow_mut();
+            samples.resize(max_frames * 2, 0);
+            // JNI may write any byte pattern here. Every i16 bit pattern is valid.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast::<i8>(), needed)
+            };
+            if env.get_byte_array_region(&pcm, 0, bytes).is_err() {
+                return;
+            }
+            #[cfg(target_endian = "big")]
+            for sample in samples.iter_mut() {
+                *sample = i16::from_le(*sample);
+            }
+            ctx.push_pcm(&samples, max_frames);
+        });
     }));
 }
 
@@ -225,8 +233,8 @@ mod tests {
         let self_val: serde_json::Value = serde_json::from_str(&self_add).unwrap();
         assert!(self_val["error"].as_str().unwrap_or_default().contains("本机"));
 
-        let pcm = vec![0u8; 1024 * 4];
-        ctx.push_pcm_bytes(&pcm, 1024);
+        let pcm = vec![0i16; 1024 * 2];
+        ctx.push_pcm(&pcm, 1024);
 
         let poll_raw = ctx.request(None).expect("poll");
         let poll_val: serde_json::Value = serde_json::from_str(&poll_raw).unwrap();

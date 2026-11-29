@@ -212,6 +212,18 @@ pub extern "system" fn Java_io_soundflow_receiver_NativeBridge_setAudioSyncOffse
     let _ = value;
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_soundflow_receiver_NativeBridge_setLegacyAudioOutputLatency(
+    _: JNIEnv,
+    _: JClass,
+    millis: jint,
+) {
+    #[cfg(target_os = "android")]
+    fusionplay_miplay_sdk::media::set_legacy_audio_output_latency_ms(millis);
+    #[cfg(not(target_os = "android"))]
+    let _ = millis;
+}
+
 fn read_jstr(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
     env.get_string(s).map(Into::into).map_err(|e| e.to_string())
 }

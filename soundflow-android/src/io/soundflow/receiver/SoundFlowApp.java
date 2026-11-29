@@ -12,6 +12,7 @@ public final class SoundFlowApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        if (android.os.Build.VERSION.SDK_INT < 26) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {

@@ -873,7 +873,7 @@ public final class LyricOrchestrator {
                 }
             }
         }
-        Collections.sort(out, Comparator.comparingLong(a -> a.startTimeMs));
+        Collections.sort(out, (a, b) -> Long.compare(a.startTimeMs, b.startTimeMs));
         return out;
     }
 

@@ -16,23 +16,22 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
+
 
 /**
  * Android 三模式音源采集引擎：
  * - SS-09: 严格 RIFF/WAV 解析（验证 fmt、支持 16/24 位 PCM 与 32 位 Float、单/双声道、重采样、奇数块填充、64MB 上限；失败保留原状态）
- * - SS-11: 单一抓音任务串行启停 + 可取消 AudioRecord + MediaProjection 撤销立即释放并回退
+ * - SS-11: 单一抓音任务串行启停 + 可取消 AudioRecord
  */
 public class AudioCaptureEngine {
     public static final int MODE_TEST_TONE = 0;
     public static final int MODE_WAV_FILE = 1;
     public static final int MODE_SYSTEM_LOOPBACK = 2;
     private static final int MAX_WAV_BYTES = 64 * 1024 * 1024;
+    private static final long RECORDER_RETRY_US = 1_000_000L;
 
     public interface Callbacks {
         void onPcmFrame(byte[] stereoPcmLe, int sampleFrames, long samplePosition);
-        void onSpectrum(float[] bands16);
     }
 
     private final Object lifecycleLock = new Object();
@@ -41,6 +40,8 @@ public class AudioCaptureEngine {
     private volatile String trackTitle = "全屋同步校准测试音 (A4/C#5/E5)";
     private volatile String trackArtist = "MiPlay Android Core";
     private volatile String lastError = "";
+    private volatile String captureError = "";
+    private boolean captureReadFailed; // guarded by captureLock
     private volatile byte[] wavData = null;
     private volatile int wavCursor = 0;
     private final AtomicBoolean wavPaused = new AtomicBoolean(false);
@@ -58,9 +59,6 @@ public class AudioCaptureEngine {
     private Recorder activeRecorder;
     private long sessionOriginUs;
     private Thread worker;
-    private Thread spectrumWorker;
-    private final Object spectrumNotify = new Object();
-    private final AtomicReference<float[]> pendingSpectrum = new AtomicReference<>(null);
     private Callbacks cbs;
     private int sampleRate = 48000;
     private int frameSamples = 1024;
@@ -76,7 +74,9 @@ public class AudioCaptureEngine {
         Recorder create(int sampleRate, int frameSamples);
     }
 
-    private final LongSupplier clock;
+    interface Clock { long getAsLong(); }
+
+    private final Clock clock;
     private final Runnable audioPriority;
 
     public AudioCaptureEngine() {
@@ -84,7 +84,7 @@ public class AudioCaptureEngine {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO));
     }
 
-    AudioCaptureEngine(LongSupplier clock, Runnable audioPriority) {
+    AudioCaptureEngine(Clock clock, Runnable audioPriority) {
         this.clock = clock;
         this.audioPriority = audioPriority;
     }
@@ -93,6 +93,7 @@ public class AudioCaptureEngine {
     public String getTrackTitle() { return trackTitle; }
     public String getTrackArtist() { return trackArtist; }
     public String getLastError() { return lastError; }
+    public String getCaptureError() { return captureError; }
     public boolean isWavPaused() { return wavPaused.get(); }
     public long getWavDurationMs() { return wavDurationMs; }
     public long getWavPositionMs() { return wavPositionMs; }
@@ -138,7 +139,7 @@ public class AudioCaptureEngine {
         for (LrcLine e : rawEntries) {
             result.add(new LrcLine(Math.max(0L, e.timeMs - offsetMs), e.text));
         }
-        result.sort(java.util.Comparator.comparingLong(a -> a.timeMs));
+        java.util.Collections.sort(result, (a, b) -> Long.compare(a.timeMs, b.timeMs));
         return result;
     }
 
@@ -235,8 +236,8 @@ public class AudioCaptureEngine {
             setCaptureSource(null);
             return;
         }
-        final Context appCtx = ctx.getApplicationContext();
-        setCaptureSource((rate, samples) -> bridge.createRecorder(appCtx, rate, samples, targetAppUid, muteLocalApp));
+        int selfUid = android.os.Process.myUid();
+        setCaptureSource((rate, samples) -> bridge.createRecorder(selfUid, rate, samples, targetAppUid, muteLocalApp));
     }
 
     public void setMuteLocalApp(boolean mute) {
@@ -309,19 +310,11 @@ public class AudioCaptureEngine {
         }
     }
 
-    public void revokeMediaProjection(String reason) {
-        synchronized (captureLock) {
-            recorderSource = null;
-            invalidateCapture();
-            if (reason != null && !reason.isEmpty()) lastError = reason;
-        }
-    }
-
     public boolean isRunningWith(int rate, int frames) {
         return running.get() && this.sampleRate == rate && this.frameSamples == frames;
     }
 
-    public boolean hasMediaProjection() {
+    public boolean hasCaptureSource() {
         return recorderSource != null;
     }
 
@@ -562,7 +555,8 @@ public class AudioCaptureEngine {
     // Called under captureLock. The worker retains release ownership until read returns.
     private void invalidateCapture() {
         captureGeneration++;
-        pendingSpectrum.set(null);
+        captureError = "";
+        captureReadFailed = false;
         if (activeRecorder != null) {
             try { activeRecorder.stop(); } catch (RuntimeException ignored) {}
             activeRecorder = null;
@@ -577,10 +571,6 @@ public class AudioCaptureEngine {
             this.sessionOriginUs = sessionOriginUs;
             this.cbs = cbs;
             running.set(true);
-            spectrumWorker = new Thread(this::runSpectrumLoop, "MiPlay-Spectrum");
-            spectrumWorker.setDaemon(true);
-            spectrumWorker.setPriority(Thread.NORM_PRIORITY - 1);
-            spectrumWorker.start();
             worker = new Thread(this::runLoop, "MiPlay-AudioEngine");
             worker.setPriority(Thread.MAX_PRIORITY);
             worker.start();
@@ -613,29 +603,7 @@ public class AudioCaptureEngine {
             invalidateCapture();
         }
         joinWorker(worker);
-        joinWorker(spectrumWorker);
         worker = null;
-        spectrumWorker = null;
-    }
-
-    private void runSpectrumLoop() {
-        while (running.get()) {
-            float[] bands = pendingSpectrum.getAndSet(null);
-            if (bands == null) {
-                synchronized (spectrumNotify) {
-                    if (!running.get()) break;
-                    bands = pendingSpectrum.getAndSet(null);
-                    if (bands == null) {
-                        try { spectrumNotify.wait(250); } catch (InterruptedException ignored) { break; }
-                        continue;
-                    }
-                }
-            }
-            Callbacks listener = this.cbs;
-            if (listener != null && running.get()) {
-                try { listener.onSpectrum(bands); } catch (Throwable ignored) {}
-            }
-        }
     }
 
     private static Recorder buildPlaybackRecorder(MediaProjection mp, int rate, int frameSamples, int targetUid) {
@@ -667,6 +635,9 @@ public class AudioCaptureEngine {
             @Override public void start() {
                 if (audio.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("AudioRecord 初始化失败");
                 audio.startRecording();
+                if (audio.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("系统未启动 AudioRecord");
+                }
             }
             @Override public int read(byte[] pcm, int offset, int length) {
                 return audio.read(pcm, offset, length, AudioRecord.READ_BLOCKING);
@@ -685,10 +656,18 @@ public class AudioCaptureEngine {
             synchronized (captureLock) {
                 if (!running.get() || generation != captureGeneration) return null;
                 activeRecorder = rec;
+                if (!captureReadFailed) captureError = "";
                 published = true;
                 return rec;
             }
         } catch (RuntimeException e) {
+            synchronized (captureLock) {
+                if (running.get() && generation == captureGeneration && captureError.isEmpty()) {
+                    String detail = e.getMessage();
+                    captureError = "无法启动系统音频内录"
+                            + (detail == null || detail.isEmpty() ? "" : "：" + detail);
+                }
+            }
             return null;
         } finally {
             if (!published && rec != null) {
@@ -705,12 +684,12 @@ public class AudioCaptureEngine {
         final long tickOriginUs = sessionOriginUs;
         long tickSamples = 0L;
         long sampleIdx = 0;
-        long lastSpecUs = 0;
         int consecutiveReadErrors = 0;
         short tailL = 0, tailR = 0;
 
         Recorder recorder = null;
         long previousGeneration = -1;
+        long retryRecorderAtUs = Long.MIN_VALUE;
         try {
             while (running.get()) {
                 int m;
@@ -733,6 +712,7 @@ public class AudioCaptureEngine {
                     consecutiveReadErrors = 0;
                     tailL = tailR = 0;
                     previousGeneration = generation;
+                    retryRecorderAtUs = Long.MIN_VALUE;
                 }
                 if (m != MODE_SYSTEM_LOOPBACK || recorder == null) {
                     long nowSamples = Math.max(0, clock.getAsLong() - tickOriginUs) * sampleRate / 1_000_000L;
@@ -744,8 +724,9 @@ public class AudioCaptureEngine {
                 }
                 boolean usedBlockingCapture = false;
                 if (m == MODE_SYSTEM_LOOPBACK) {
-                    if (recorder == null && source != null) {
+                    if (recorder == null && source != null && clock.getAsLong() >= retryRecorderAtUs) {
                         recorder = createPlaybackRecorder(source, generation);
+                        if (recorder == null) retryRecorderAtUs = clock.getAsLong() + RECORDER_RETRY_US;
                     }
                     if (recorder != null) {
                         int read = 0;
@@ -755,6 +736,13 @@ public class AudioCaptureEngine {
                             try {
                                 r = recorder.read(pcm, read, frameBytes - read);
                             } catch (Exception ex) {
+                                synchronized (captureLock) {
+                                    if (generation == captureGeneration && running.get() && activeRecorder == recorder) {
+                                        String detail = ex.getMessage();
+                                        captureError = detail == null || detail.isEmpty() ? "系统音频内录已中断" : detail;
+                                        captureReadFailed = true;
+                                    }
+                                }
                                 err = true;
                                 break;
                             }
@@ -784,6 +772,9 @@ public class AudioCaptureEngine {
                                     if (activeRecorder == recorder) {
                                         try { activeRecorder.stop(); } catch (RuntimeException ignored) {}
                                         activeRecorder = null;
+                                        if (captureError.isEmpty()) captureError = "系统音频内录已中断";
+                                        captureReadFailed = true;
+                                        retryRecorderAtUs = clock.getAsLong() + RECORDER_RETRY_US;
                                     }
                                 }
                                 consecutiveReadErrors = 0;
@@ -793,6 +784,14 @@ public class AudioCaptureEngine {
                             tailR = (short) ((pcm[frameBytes - 2] & 0xFF) | (pcm[frameBytes - 1] << 8));
                             consecutiveReadErrors = 0;
                             usedBlockingCapture = true;
+                            if (!captureError.isEmpty()) {
+                                synchronized (captureLock) {
+                                    if (generation == captureGeneration && activeRecorder == recorder) {
+                                        captureError = "";
+                                        captureReadFailed = false;
+                                    }
+                                }
+                            }
                         }
                     } else {
                         Arrays.fill(pcm, (byte) 0);
@@ -837,14 +836,6 @@ public class AudioCaptureEngine {
                     if (generation != captureGeneration) continue;
                     if (cbs != null) {
                         cbs.onPcmFrame(pcm, frameSamples, tickSamples);
-                        long nowSpec = clock.getAsLong();
-                        if (nowSpec - lastSpecUs >= 120_000L) {
-                            lastSpecUs = nowSpec;
-                            pendingSpectrum.set(computeSpectrum(pcm, frameSamples));
-                            synchronized (spectrumNotify) {
-                                spectrumNotify.notify();
-                            }
-                        }
                     }
                 }
 
@@ -866,22 +857,4 @@ public class AudioCaptureEngine {
         }
     }
 
-    private static float[] computeSpectrum(byte[] pcm, int frames) {
-        float[] bands = new float[16];
-        int step = Math.max(1, frames / 16);
-        for (int b = 0; b < 16; b++) {
-            double sum = 0;
-            int cnt = 0;
-            for (int i = b * step; i < Math.min(frames, (b + 1) * step); i++) {
-                int off = i * 4;
-                short l = (short) ((pcm[off] & 0xFF) | (pcm[off + 1] << 8));
-                short r = (short) ((pcm[off + 2] & 0xFF) | (pcm[off + 3] << 8));
-                double v = (l + r) * 0.5 / 32768.0;
-                sum += v * v;
-                cnt++;
-            }
-            bands[b] = Math.min(1.0f, (float) (cnt > 0 ? Math.sqrt(sum / cnt) * 3.5 : 0.0));
-        }
-        return bands;
-    }
 }

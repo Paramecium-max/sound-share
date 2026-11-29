@@ -76,6 +76,18 @@ public final class ShizukuCaptureBridge {
         }
     }
 
+    public boolean canRoutePlayback() {
+        try {
+            return isGranted() && Shizuku.getUid() == 2000
+                    && Shizuku.checkRemotePermission("android.permission.MODIFY_AUDIO_ROUTING")
+                    == PackageManager.PERMISSION_GRANTED
+                    && Shizuku.checkRemotePermission("android.permission.CAPTURE_AUDIO_OUTPUT")
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public boolean requestPermission() {
         try {
             if (!Shizuku.pingBinder() || Shizuku.isPreV11()) return false;
@@ -102,8 +114,8 @@ public final class ShizukuCaptureBridge {
                 return remoteService;
             }
         }
-        if (!isGranted()) {
-            throw new SecurityException("Shizuku permission not granted");
+        if (!canRoutePlayback()) {
+            throw new SecurityException("Shizuku 的 ADB shell 未具备音频路由权限");
         }
         final CountDownLatch latch = new CountDownLatch(1);
         final IBinder[] holder = new IBinder[1];
